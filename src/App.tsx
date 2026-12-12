@@ -35,7 +35,42 @@ import { Footer } from './components/Footer';
 import { LiveClassesView, DailyUpdatesView } from './components/LiveUpdatesView';
 
 const SYNCED_CATALOG_SNAPSHOT_KEY = 'l2r_synced_batches_snapshot';
+const COURSE_DETAIL_CACHE_KEY = 'l2r_course_detail_cache_v1';
 const DEVICE_ID_STORAGE_KEY = 'l2r_parmar_device_id';
+
+const courseDetailMemCache = new Map<string, CourseDetailResponse>();
+
+function readCachedCourseDetail(courseId: string): CourseDetailResponse | null {
+  const mem = courseDetailMemCache.get(courseId);
+  if (mem) return mem;
+  try {
+    const raw = localStorage.getItem(COURSE_DETAIL_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, { savedAt: number; data: CourseDetailResponse }>;
+    const entry = parsed?.[courseId];
+    if (entry?.data && Array.isArray(entry.data.tree)) {
+      courseDetailMemCache.set(courseId, entry.data);
+      return entry.data;
+    }
+  } catch {}
+  return null;
+}
+
+function writeCachedCourseDetail(courseId: string, data: CourseDetailResponse): void {
+  if (!courseId || !data || !Array.isArray(data.tree)) return;
+  courseDetailMemCache.set(courseId, data);
+  try {
+    const raw = localStorage.getItem(COURSE_DETAIL_CACHE_KEY);
+    const parsed: Record<string, { savedAt: number; data: CourseDetailResponse }> = raw ? JSON.parse(raw) : {};
+    parsed[courseId] = { savedAt: Date.now(), data };
+    const entries = Object.entries(parsed)
+      .sort((a, b) => (b[1]?.savedAt || 0) - (a[1]?.savedAt || 0))
+      .slice(0, 12);
+    localStorage.setItem(COURSE_DETAIL_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore quota errors
+  }
+}
 
 function getBrowserDeviceId(): string {
   try {
@@ -977,102 +1012,203 @@ export default function App() {
   const courseLoadSeqRef = useRef<number>(0);
   const folderAbortRef = useRef<AbortController | null>(null);
   const folderLoadSeqRef = useRef<number>(0);
+  const prefetchedIdsRef = useRef<Set<string>>(new Set());
 
-  // Open a course dynamically using active session credentials & aborting stale requests
-  const handleOpenCourse = useCallback(async (course: Course, options?: { pushHistory?: boolean; refresh?: boolean }) => {
-    const shouldPushHistory = options?.pushHistory !== false;
-    const refreshSuffix = options?.refresh ? '?refresh=1' : '';
-    if (shouldPushHistory && typeof window !== 'undefined') {
-      const targetHash = `#course=${encodeURIComponent(course.id)}`;
-      if (window.location.hash !== targetHash) {
-        window.history.pushState({ view: 'course', courseId: course.id }, '', targetHash);
-      }
-    }
-
-    if (courseAbortRef.current) {
-      courseAbortRef.current.abort();
-    }
-    if (folderAbortRef.current) {
-      folderAbortRef.current.abort();
-    }
-    folderLoadSeqRef.current++;
-
-    const controller = new AbortController();
-    courseAbortRef.current = controller;
-    const reqSeq = ++courseLoadSeqRef.current;
-
-    const timeoutId = window.setTimeout(() => {
-      controller.abort();
-    }, 25000);
-
-    setSelectedCourse(course);
-    setCourseDetail(null);
-    setView('course');
-    setActiveVideo(null);
-    setShowVideoModal(false);
-    setDetailError('');
-    setFolderError('');
-    setLoadingFolder(false);
-    setLoadingDetail(true);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-
-    // Store in continue learning
-    setLastCourse(course);
-    try {
-      localStorage.setItem('l2r_study_last_course_parmar', JSON.stringify(course));
-    } catch {}
-
-    // Fetch live Parmar Academy course details, folders, videos, live streams & PDFs
-    try {
-      const headers = buildAuthHeaders(authToken, currentUser?.userId);
-      const res = await fetch(`/api/course/${encodeURIComponent(course.id)}${refreshSuffix}`, {
+  // Quietly prefetch batch details into memory & localStorage on hover/focus or top enrolled batches
+  const prefetchCourse = useCallback(
+    (courseOrId: Course | string) => {
+      const courseId = typeof courseOrId === 'string' ? courseOrId : courseOrId?.id;
+      if (!courseId || prefetchedIdsRef.current.has(courseId)) return;
+      prefetchedIdsRef.current.add(courseId);
+      fetch(`/api/course/${encodeURIComponent(courseId)}`, {
         credentials: 'include',
-        headers,
-        signal: controller.signal
-      });
+        headers: buildAuthHeaders(authToken, currentUser?.userId),
+        signal: AbortSignal.timeout(15000)
+      })
+        .then(async (res) => {
+          if (!res.ok) {
+            prefetchedIdsRef.current.delete(courseId);
+            return;
+          }
+          const detail: CourseDetailResponse = await res.json().catch(() => null);
+          if (detail?.course_id && Array.isArray(detail.tree)) {
+            writeCachedCourseDetail(courseId, detail);
+          }
+        })
+        .catch(() => {
+          prefetchedIdsRef.current.delete(courseId);
+        });
+    },
+    [authToken, currentUser?.userId]
+  );
 
-      if (reqSeq !== courseLoadSeqRef.current) return;
-
-      if (!res.ok) {
-        const errPayload = await res.json().catch(() => ({}));
-        setCourseDetail(null);
-        setDetailError(
-          errPayload?.error ||
-            'Unable to load batch curriculum right now. Please check your connection and retry.'
-        );
-        return;
+  // Auto-prefetch Continue Studying & top enrolled batches in the background for instant opening
+  useEffect(() => {
+    if (courses.length === 0) return;
+    const targets: string[] = [];
+    if (lastCourse?.id) targets.push(lastCourse.id);
+    for (const c of courses) {
+      if (c.enrolled || c.unlockedForAll) {
+        if (!targets.includes(c.id)) targets.push(c.id);
       }
-
-      const detail: CourseDetailResponse = await res.json();
-      if (reqSeq !== courseLoadSeqRef.current) return;
-
-      setCourseDetail(detail);
-      if (detail?.course) {
-        const mergedSelected: Course = {
-          ...course,
-          ...detail.course,
-          thumbnail: detail.course.thumbnail || course.thumbnail
-        };
-        setSelectedCourse(mergedSelected);
-        setCourses((prev) =>
-          prev.map((c) => (c.id === course.id ? { ...c, ...mergedSelected } : c))
-        );
-      }
-    } catch (err: any) {
-      if (reqSeq !== courseLoadSeqRef.current) return;
-      setCourseDetail(null);
-      setDetailError(
-        err?.name === 'AbortError'
-          ? 'Loading batch content timed out. Please retry.'
-          : 'Unable to load batch curriculum right now. Please retry.'
-      );
-    } finally {
-      window.clearTimeout(timeoutId);
-      if (reqSeq === courseLoadSeqRef.current) {
-        setLoadingDetail(false);
-      }
+      if (targets.length >= 4) break;
     }
-  }, [authToken, currentUser?.userId]);
+    const timerIds = targets.map((id, idx) =>
+      window.setTimeout(() => {
+        prefetchCourse(id);
+      }, 250 + idx * 350)
+    );
+    return () => {
+      timerIds.forEach((t) => window.clearTimeout(t));
+    };
+  }, [courses, lastCourse?.id, prefetchCourse]);
+
+  // Open a course with 0ms instant cache rendering + silent background revalidation & auto-retry
+  const handleOpenCourse = useCallback(
+    async (course: Course, options?: { pushHistory?: boolean; refresh?: boolean }) => {
+      const shouldPushHistory = options?.pushHistory !== false;
+      const forceRefresh = Boolean(options?.refresh);
+      const refreshSuffix = forceRefresh ? '?refresh=1' : '';
+      if (shouldPushHistory && typeof window !== 'undefined') {
+        const targetHash = `#course=${encodeURIComponent(course.id)}`;
+        if (window.location.hash !== targetHash) {
+          window.history.pushState({ view: 'course', courseId: course.id }, '', targetHash);
+        }
+      }
+
+      if (courseAbortRef.current) {
+        courseAbortRef.current.abort();
+      }
+      if (folderAbortRef.current) {
+        folderAbortRef.current.abort();
+      }
+      folderLoadSeqRef.current++;
+
+      const controller = new AbortController();
+      courseAbortRef.current = controller;
+      const reqSeq = ++courseLoadSeqRef.current;
+
+      const cachedDetail = !forceRefresh ? readCachedCourseDetail(course.id) : null;
+      const hasCached = Boolean(cachedDetail && cachedDetail.tree && cachedDetail.tree.length > 0);
+
+      setSelectedCourse(
+        cachedDetail?.course
+          ? { ...course, ...cachedDetail.course, thumbnail: cachedDetail.course.thumbnail || course.thumbnail }
+          : course
+      );
+      setCourseDetail(hasCached ? cachedDetail : null);
+      setView('course');
+      setActiveVideo(null);
+      setShowVideoModal(false);
+      setDetailError('');
+      setFolderError('');
+      setLoadingFolder(false);
+      setLoadingDetail(!hasCached);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+
+      // Store in continue learning
+      setLastCourse(course);
+      try {
+        localStorage.setItem('l2r_study_last_course_parmar', JSON.stringify(course));
+      } catch {}
+
+      const fetchDetailAttempt = async (attemptTimeoutMs: number): Promise<CourseDetailResponse> => {
+        const attemptController = new AbortController();
+        const onOuterAbort = () => attemptController.abort();
+        controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+        const attemptTimer = window.setTimeout(() => attemptController.abort(), attemptTimeoutMs);
+        try {
+          const headers = buildAuthHeaders(authToken, currentUser?.userId);
+          const res = await fetch(`/api/course/${encodeURIComponent(course.id)}${refreshSuffix}`, {
+            credentials: 'include',
+            headers,
+            signal: attemptController.signal
+          });
+          if (!res.ok) {
+            const errPayload = await res.json().catch(() => ({}));
+            throw new Error(
+              errPayload?.error ||
+                'Unable to load batch curriculum right now. Please check your connection and retry.'
+            );
+          }
+          return (await res.json()) as CourseDetailResponse;
+        } finally {
+          window.clearTimeout(attemptTimer);
+          controller.signal.removeEventListener('abort', onOuterAbort);
+        }
+      };
+
+      try {
+        let detail: CourseDetailResponse;
+        try {
+          detail = await fetchDetailAttempt(30000);
+        } catch (firstErr: any) {
+          if (controller.signal.aborted || reqSeq !== courseLoadSeqRef.current) {
+            return;
+          }
+          // Automatic silent retry once for uncached transient timeouts/network glitches
+          if (!hasCached && (firstErr?.name === 'AbortError' || /fetch|network|timeout/i.test(String(firstErr?.message || '')))) {
+            detail = await fetchDetailAttempt(35000);
+          } else {
+            throw firstErr;
+          }
+        }
+
+        if (reqSeq !== courseLoadSeqRef.current) return;
+
+        writeCachedCourseDetail(course.id, detail);
+        setCourseDetail(detail);
+        if (detail?.course) {
+          const mergedSelected: Course = {
+            ...course,
+            ...detail.course,
+            thumbnail: detail.course.thumbnail || course.thumbnail
+          };
+          setSelectedCourse(mergedSelected);
+          setCourses((prev) =>
+            prev.map((c) => (c.id === course.id ? { ...c, ...mergedSelected } : c))
+          );
+        }
+
+        // If server is finishing deep folder sync in background, quietly refresh once after 3.5s
+        if (detail?.course && detail.course.synced === false) {
+          window.setTimeout(() => {
+            if (reqSeq !== courseLoadSeqRef.current || activeViewRef.current !== 'course') return;
+            fetch(`/api/course/${encodeURIComponent(course.id)}`, {
+              credentials: 'include',
+              headers: buildAuthHeaders(authToken, currentUser?.userId),
+              signal: AbortSignal.timeout(15000)
+            })
+              .then(async (bgRes) => {
+                if (!bgRes.ok || reqSeq !== courseLoadSeqRef.current) return;
+                const bgDetail: CourseDetailResponse = await bgRes.json().catch(() => null);
+                if (bgDetail && Array.isArray(bgDetail.tree) && bgDetail.tree.length > 0) {
+                  writeCachedCourseDetail(course.id, bgDetail);
+                  setCourseDetail(bgDetail);
+                }
+              })
+              .catch(() => {});
+          }, 3500);
+        }
+      } catch (err: any) {
+        if (reqSeq !== courseLoadSeqRef.current || controller.signal.aborted) return;
+        // If we already rendered cached data, keep it visible cleanly instead of showing an error
+        if (!hasCached) {
+          setCourseDetail(null);
+          setDetailError(
+            err?.name === 'AbortError'
+              ? 'Loading batch content timed out. Please retry.'
+              : err?.message || 'Unable to load batch curriculum right now. Please retry.'
+          );
+        }
+      } finally {
+        if (reqSeq === courseLoadSeqRef.current) {
+          setLoadingDetail(false);
+        }
+      }
+    },
+    [authToken, currentUser?.userId]
+  );
 
   // Dynamically fetch selected folder's subfolders, lectures, PDFs, and pre-resolved video streams
   const handleOpenFolder = useCallback(
@@ -1087,36 +1223,49 @@ export default function App() {
       folderAbortRef.current = controller;
       const reqSeq = ++folderLoadSeqRef.current;
 
-      const timeoutId = window.setTimeout(() => {
-        controller.abort();
-      }, 25000);
-
       setFolderError('');
       setLoadingFolder(true);
 
-      try {
-        const headers = buildAuthHeaders(authToken, currentUser?.userId);
-        const refreshSuffix = forceRefresh ? '?refresh=1' : '';
-        const res = await fetch(
-          `/api/course/${encodeURIComponent(activeCourseId)}/folder/${encodeURIComponent(node.id)}${refreshSuffix}`,
-          {
-            credentials: 'include',
-            headers,
-            signal: controller.signal
-          }
-        );
-
-        if (reqSeq !== folderLoadSeqRef.current) return;
-
-        if (!res.ok) {
-          const errPayload = await res.json().catch(() => ({}));
-          setFolderError(
-            errPayload?.error || 'Unable to fetch updated contents for this folder.'
+      const fetchFolderAttempt = async (timeoutMs: number) => {
+        const attemptController = new AbortController();
+        const onOuterAbort = () => attemptController.abort();
+        controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+        const timer = window.setTimeout(() => attemptController.abort(), timeoutMs);
+        try {
+          const headers = buildAuthHeaders(authToken, currentUser?.userId);
+          const refreshSuffix = forceRefresh ? '?refresh=1' : '';
+          const res = await fetch(
+            `/api/course/${encodeURIComponent(activeCourseId)}/folder/${encodeURIComponent(node.id)}${refreshSuffix}`,
+            {
+              credentials: 'include',
+              headers,
+              signal: attemptController.signal
+            }
           );
-          return;
+          if (!res.ok) {
+            const errPayload = await res.json().catch(() => ({}));
+            throw new Error(errPayload?.error || 'Unable to fetch updated contents for this folder.');
+          }
+          return await res.json();
+        } finally {
+          window.clearTimeout(timer);
+          controller.signal.removeEventListener('abort', onOuterAbort);
+        }
+      };
+
+      try {
+        let payload: any;
+        try {
+          payload = await fetchFolderAttempt(25000);
+        } catch (firstErr: any) {
+          if (controller.signal.aborted || reqSeq !== folderLoadSeqRef.current) return;
+          if (firstErr?.name === 'AbortError' || /fetch|network|timeout/i.test(String(firstErr?.message || ''))) {
+            payload = await fetchFolderAttempt(30000);
+          } else {
+            throw firstErr;
+          }
         }
 
-        const payload = await res.json();
         if (reqSeq !== folderLoadSeqRef.current) return;
 
         const updatedNode: TreeNode = payload?.folder || {
@@ -1129,20 +1278,21 @@ export default function App() {
 
         setCourseDetail((prev) => {
           if (!prev || prev.course_id !== activeCourseId) return prev;
-          return {
+          const nextDetail: CourseDetailResponse = {
             ...prev,
             tree: updateTreeNodeById(prev.tree || [], node.id, updatedNode)
           };
+          writeCachedCourseDetail(activeCourseId, nextDetail);
+          return nextDetail;
         });
       } catch (err: any) {
-        if (reqSeq !== folderLoadSeqRef.current) return;
+        if (reqSeq !== folderLoadSeqRef.current || controller.signal.aborted) return;
         setFolderError(
           err?.name === 'AbortError'
             ? 'Loading folder contents timed out. Please retry.'
-            : 'Network error while loading folder contents.'
+            : err?.message || 'Network error while loading folder contents.'
         );
       } finally {
-        window.clearTimeout(timeoutId);
         if (reqSeq === folderLoadSeqRef.current) {
           setLoadingFolder(false);
         }
@@ -2338,6 +2488,7 @@ export default function App() {
                     key={course.id}
                     course={course}
                     onSelect={handleOpenCourse}
+                    onPrefetch={prefetchCourse}
                     isSaved={savedCourses.some(sc => sc.id === course.id)}
                     onToggleSave={handleToggleSave}
                     accentIndex={idx}

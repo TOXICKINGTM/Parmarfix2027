@@ -5,6 +5,7 @@ import { Course } from '../types';
 interface CourseCardProps {
   course: Course;
   onSelect: (course: Course) => void;
+  onPrefetch?: (course: Course) => void;
   isSaved: boolean;
   onToggleSave: (course: Course) => void;
   accentIndex?: number;
@@ -36,6 +37,7 @@ const DEFAULT_THUMB = 'https://i.ibb.co/GfN6H9cB/IMG-20261128-091909-354.jpg';
 export const CourseCard: React.FC<CourseCardProps> = ({
   course,
   onSelect,
+  onPrefetch,
   isSaved,
   onToggleSave,
   accentIndex = 0
@@ -46,7 +48,10 @@ export const CourseCard: React.FC<CourseCardProps> = ({
 
   return (
     <div
-      className={`relative rounded-2xl bg-[#09090b] border ${accent.border} overflow-hidden flex flex-col transition-all duration-200 hover:bg-[#0d0d10]`}
+      onMouseEnter={() => onPrefetch?.(course)}
+      onFocus={() => onPrefetch?.(course)}
+      onTouchStart={() => onPrefetch?.(course)}
+      className={`relative rounded-2xl bg-[#09090b] border ${accent.border} overflow-hidden flex flex-col transition-all duration-200 hover:bg-[#0d0d10] hover:-translate-y-0.5 hover:shadow-xl hover:shadow-black/60`}
     >
       {/* Subtle top edge ambient tint */}
       <div className={`pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b ${accent.glow}`} />

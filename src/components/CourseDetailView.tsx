@@ -962,9 +962,33 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
 
         {/* LOADING / ERROR STATES */}
         {loading ? (
-          <div className="p-10 text-center rounded-2xl oled-card space-y-3">
-            <div className="w-8 h-8 border-2 border-white/20 border-t-amber-400 rounded-full animate-spin mx-auto" />
-            <p className="text-zinc-300 font-medium text-sm">Loading batch folders, videos, and notes...</p>
+          <div className="space-y-4 animate-in fade-in duration-200">
+            <div className="flex items-center justify-between gap-3 px-1">
+              <div className="flex items-center gap-2.5">
+                <div className="w-4 h-4 border-2 border-amber-400/30 border-t-amber-400 rounded-full animate-spin" />
+                <p className="text-zinc-300 font-medium text-xs sm:text-sm">
+                  Preparing folders, HD lectures &amp; panel notes...
+                </p>
+              </div>
+              <span className="text-[11px] text-zinc-500 font-mono">Instant Sync</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {[...Array(6)].map((_, idx) => (
+                <div
+                  key={idx}
+                  className="p-4 rounded-2xl bg-[#09090b] border border-white/10 flex items-center justify-between gap-3 animate-pulse"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <div className="w-11 h-11 rounded-xl bg-zinc-900 border border-white/10 shrink-0" />
+                    <div className="space-y-2 flex-1">
+                      <div className="h-3.5 w-3/4 rounded-md bg-zinc-800" />
+                      <div className="h-2.5 w-1/2 rounded-md bg-zinc-900" />
+                    </div>
+                  </div>
+                  <div className="w-7 h-7 rounded-lg bg-zinc-900 shrink-0" />
+                </div>
+              ))}
+            </div>
           </div>
         ) : detailError ? (
           <div className="p-8 text-center rounded-2xl oled-card border border-rose-500/30 space-y-3">
