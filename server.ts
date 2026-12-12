@@ -90,6 +90,7 @@ interface StoredVideoStream {
   ytFlag: number;
   candidates: ResolvedStreamCandidate[];
   updatedAt: number;
+  verifiedAt?: number;
   resolvedFromDetails?: boolean;
   cookieHeader?: string;
   freeFlag?: string;
@@ -159,7 +160,10 @@ const folderDetailCache = new Map<string, CacheEntry<any>>();
 const courseLiveCache = new Map<string, CacheEntry<{ liveItems: any[]; prevLiveItems: any[] }>>();
 const inflightCourseDetails = new Map<string, Promise<{ statusCode: number; data: any }>>();
 const inflightFolderDetails = new Map<string, Promise<{ statusCode: number; data: any }>>();
+const inflightVideoResolutions = new Map<string, Promise<{ statusCode: number; payload: any }>>();
 const videoStreamCache = new Map<string, StoredVideoStream & { expiresAt: number }>();
+const workingRefererByHost = new Map<string, { referer: string; expiresAt: number }>();
+const m3u8RewriteCache = new Map<string, { body: string; expiresAt: number }>();
 const streamProxyAuthMap = new Map<string, StreamProxyAuthContext>();
 const encryptedPdfMetaMap = new Map<string, EncryptedPdfMeta>();
 const decryptedPdfCache = new Map<string, { buf: Buffer; expiresAt: number }>();
@@ -4485,19 +4489,20 @@ function getUpstreamReferersForTarget(target: URL, explicitPdfHint = false): str
     lower.includes('pdfweb') ||
     lower.includes('appx-pdf-keyset');
 
-  if (isPdf) {
-    return [
-      'https://pdfweb.classx.co.in/',
-      'https://parmaracademy.in/'
-    ];
-  }
+  const defaults = isPdf
+    ? ['https://pdfweb.classx.co.in/', 'https://parmaracademy.in/']
+    : [
+        'https://parmaracademy.in/',
+        'https://appx-play.akamai.net.in/',
+        'https://player.appx.co.in/',
+        'https://pdfweb.classx.co.in/'
+      ];
 
-  return [
-    'https://parmaracademy.in/',
-    'https://appx-play.akamai.net.in/',
-    'https://player.appx.co.in/',
-    'https://pdfweb.classx.co.in/'
-  ];
+  const cached = workingRefererByHost.get(target.hostname.toLowerCase());
+  if (cached && cached.expiresAt > Date.now() && defaults.includes(cached.referer)) {
+    return [cached.referer, ...defaults.filter((r) => r !== cached.referer)];
+  }
+  return defaults;
 }
 
 function buildMediaTargetFallbacks(target: URL): URL[] {
@@ -4533,15 +4538,18 @@ async function fetchUpstreamMediaWithFallback(
     userAgent?: string;
     cookieHeader?: string;
     timeoutMs?: number;
+    fastProbe?: boolean;
   } = {}
 ): Promise<Response | null> {
   const method = options.method || 'GET';
-  const targetsToTry = buildMediaTargetFallbacks(target);
+  const allTargets = buildMediaTargetFallbacks(target);
+  const targetsToTry = options.fastProbe ? allTargets.slice(0, 1) : allTargets;
   const timeoutMs = options.timeoutMs || 15000;
 
   let lastResponse: Response | null = null;
   for (const candidateTarget of targetsToTry) {
-    const referers = getUpstreamReferersForTarget(candidateTarget);
+    const allReferers = getUpstreamReferersForTarget(candidateTarget);
+    const referers = options.fastProbe ? allReferers.slice(0, 2) : allReferers;
     for (let i = 0; i < referers.length; i++) {
       const ref = referers[i];
       const headers: Record<string, string> = {
@@ -4564,6 +4572,10 @@ async function fetchUpstreamMediaWithFallback(
           signal: AbortSignal.timeout(timeoutMs)
         });
         if (upstream.ok || upstream.status === 206) {
+          workingRefererByHost.set(candidateTarget.hostname.toLowerCase(), {
+            referer: ref,
+            expiresAt: Date.now() + 15 * 60 * 1000
+          });
           return upstream;
         }
         lastResponse = upstream;
@@ -4640,7 +4652,8 @@ async function probeCandidatePlayability(
       method: candidate.stream_type === 'hls' || candidate.stream_type === 'direct' ? 'GET' : 'HEAD',
       range: candidate.stream_type === 'mp4' ? 'bytes=0-0' : undefined,
       cookieHeader,
-      timeoutMs: 3200
+      timeoutMs: 1400,
+      fastProbe: true
     });
     if (!res) return false;
     return res.ok || res.status === 206;
@@ -4654,15 +4667,54 @@ async function orderCandidatesByReachability(
   cookieHeader?: string
 ): Promise<{ ordered: ResolvedStreamCandidate[]; anyVerified: boolean }> {
   if (candidates.length === 0) return { ordered: [], anyVerified: false };
-  const head = candidates.slice(0, 8);
-  const tail = candidates.slice(8);
-  const checks = await Promise.all(
-    head.map((c) => probeCandidatePlayability(c, cookieHeader).catch(() => false))
-  );
+  if (candidates[0]?.stream_type === 'youtube') {
+    return { ordered: candidates, anyVerified: true };
+  }
+  const head = candidates.slice(0, 4);
+  const tail = candidates.slice(4);
+  const results = new Array<boolean | null>(head.length).fill(null);
+
+  await new Promise<void>((resolve) => {
+    let settled = 0;
+    let resolvedEarly = false;
+    const finish = () => {
+      if (!resolvedEarly) {
+        resolvedEarly = true;
+        resolve();
+      }
+    };
+    const timer = setTimeout(finish, 1600);
+
+    head.forEach((c, idx) => {
+      probeCandidatePlayability(c, cookieHeader)
+        .catch(() => false)
+        .then((ok) => {
+          results[idx] = ok;
+          settled++;
+          // Return immediately as soon as the highest-priority candidate succeeds, or any candidate succeeds after a brief grace
+          if (ok && idx === 0) {
+            clearTimeout(timer);
+            finish();
+            return;
+          }
+          if (ok && !resolvedEarly) {
+            setTimeout(() => {
+              clearTimeout(timer);
+              finish();
+            }, 80);
+          }
+          if (settled >= head.length) {
+            clearTimeout(timer);
+            finish();
+          }
+        });
+    });
+  });
+
   const verified: ResolvedStreamCandidate[] = [];
   const unverified: ResolvedStreamCandidate[] = [];
   head.forEach((c, idx) => {
-    if (checks[idx]) verified.push(c);
+    if (results[idx] === true) verified.push(c);
     else unverified.push(c);
   });
   return {
@@ -4684,14 +4736,19 @@ async function fetchLiveVideoCandidatesFromParmar(
   freeFlag?: string;
 } | null> {
   const authHeaders = buildAppxAuthHeaders(token, userId);
-  let vidObj: any = null;
+  const detailResponses = await Promise.all(
+    ['0', '1'].map((folderWise) =>
+      fetchJsonWithTimeout(
+        `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=${folderWise}`,
+        { headers: authHeaders },
+        4500,
+        1
+      ).catch(() => null)
+    )
+  );
 
-  for (const folderWise of ['0', '1']) {
-    const detailRes = await fetchJsonWithTimeout(
-      `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=${folderWise}`,
-      { headers: authHeaders },
-      9000
-    );
+  let vidObj: any = null;
+  for (const detailRes of detailResponses) {
     if (detailRes?.data) {
       const parsed = Array.isArray(detailRes.data) ? detailRes.data[0] : detailRes.data;
       if (parsed && typeof parsed === 'object') {
@@ -4711,8 +4768,9 @@ async function fetchLiveVideoCandidatesFromParmar(
     const hlsMediaRes = await fetchJsonWithTimeout(
       `${PARMAR_API_BASE}/get/getHlsQualtiesFromMediaId?media_id=${encodeURIComponent(mediaId)}`,
       { headers: authHeaders },
-      7000
-    );
+      4500,
+      1
+    ).catch(() => null);
     const rawMediaData = hlsMediaRes?.data;
     if (typeof rawMediaData === 'string') {
       const qualities = parseHlsQualitiesFromPlaylist(rawMediaData);
@@ -4734,12 +4792,17 @@ async function fetchLiveVideoCandidatesFromParmar(
   }
 
   if (videoKey) {
-    for (const folderWise of ['0', '1']) {
-      const drmRes = await fetchJsonWithTimeout(
-        `${PARMAR_API_BASE}/get/get_mpd_drm_links?videoid=${encodeURIComponent(videoId)}&folder_wise_course=${folderWise}`,
-        { headers: authHeaders },
-        7000
-      );
+    const drmResponses = await Promise.all(
+      ['0', '1'].map((folderWise) =>
+        fetchJsonWithTimeout(
+          `${PARMAR_API_BASE}/get/get_mpd_drm_links?videoid=${encodeURIComponent(videoId)}&folder_wise_course=${folderWise}`,
+          { headers: authHeaders },
+          4500,
+          1
+        ).catch(() => null)
+      )
+    );
+    for (const drmRes of drmResponses) {
       if (Array.isArray(drmRes?.data) && drmRes.data.length > 0) {
         for (const dItem of drmRes.data) {
           const decPath = decryptAppxField(dItem?.path) || String(dItem?.path || '');
@@ -4810,6 +4873,13 @@ async function resolveVideoStream(
     const topicId = parts[4] || '';
     const ytFlag = Number(parts[5] || '0');
 
+    const inflightVideoKey = `${cleanAsset}:${forceRefresh ? 'refresh' : 'std'}:${token ? 'auth' : 'pub'}`;
+    const existingVideoPromise = inflightVideoResolutions.get(inflightVideoKey);
+    if (existingVideoPromise) {
+      return existingVideoPromise;
+    }
+
+    const resolvePromise = (async () => {
     const memCached = videoStreamCache.get(cleanAsset);
     const dbStored = syncedDb.batches[courseId]?.videoStreams?.[cleanAsset];
     const existingEntry: StoredVideoStream | null =
@@ -4817,21 +4887,46 @@ async function resolveVideoStream(
 
     const existingCandidates = existingEntry ? sanitizeStreamCandidates(existingEntry.candidates) : [];
 
-    // 2. Use cached/stored stream immediately ONLY if it is already verified or doesn't need fresh authenticated detail upgrade
-    const shouldUpgradeWithDetails =
-      Boolean(token && userId && courseId && videoId && videoId !== 'demo') &&
-      (forceRefresh || !existingEntry || !existingEntry.resolvedFromDetails);
+    // 2. Instant return path when cached candidates are valid/fresh; avoid slow live detail round-trips on playable cached URLs
+    if (existingEntry && existingCandidates.length > 0 && !forceRefresh) {
+      const recentlyVerified =
+        Boolean(existingEntry.verifiedAt && Date.now() - existingEntry.verifiedAt < 15 * 60 * 1000) ||
+        existingCandidates[0]?.stream_type === 'youtube';
 
-    if (existingEntry && existingCandidates.length > 0 && !shouldUpgradeWithDetails) {
+      if (recentlyVerified) {
+        const playback = buildClientPlaybackUrls(existingCandidates, existingEntry.cookieHeader);
+        return {
+          statusCode: 200,
+          payload: {
+            status: 'success',
+            code: 200,
+            action: 'get_video_url',
+            asset_id: cleanAsset,
+            stream_type: playback.primaryType,
+            video_url: playback.primaryUrl,
+            embed_url: playback.primaryUrl,
+            fallback_urls: playback.fallbackUrls,
+            verified: true,
+            requiresUpstreamAuth: false,
+            title: cleanTitle || existingEntry.title
+          }
+        };
+      }
+
       const probed = await orderCandidatesByReachability(
         existingCandidates,
         existingEntry.cookieHeader
       );
-      // If cached authenticated stream expired/died and user has upstream token, fall through to live refresh
-      const staleAuthStream =
-        !probed.anyVerified && Boolean(token && userId && courseId && videoId && videoId !== 'demo');
 
-      if (!staleAuthStream && (probed.anyVerified || hasAppSession || token)) {
+      if (probed.anyVerified || (!token && hasAppSession)) {
+        if (probed.anyVerified) {
+          videoStreamCache.set(cleanAsset, {
+            ...existingEntry,
+            candidates: probed.ordered,
+            verifiedAt: Date.now(),
+            expiresAt: Date.now() + 30 * 60 * 1000
+          });
+        }
         const playback = buildClientPlaybackUrls(probed.ordered, existingEntry.cookieHeader);
         return {
           statusCode: 200,
@@ -4965,6 +5060,7 @@ async function resolveVideoStream(
         ytFlag,
         candidates: probed.ordered,
         updatedAt: Date.now(),
+        ...(probed.anyVerified ? { verifiedAt: Date.now() } : {}),
         resolvedFromDetails: Boolean(resolvedFromDetails || existingEntry?.resolvedFromDetails),
         ...(resolvedCookieHeader ? { cookieHeader: resolvedCookieHeader } : {}),
         ...(resolvedFreeFlag !== undefined ? { freeFlag: resolvedFreeFlag } : {})
@@ -5012,6 +5108,12 @@ async function resolveVideoStream(
         title: resolvedTitle
       }
     };
+    })().finally(() => {
+      inflightVideoResolutions.delete(inflightVideoKey);
+    });
+
+    inflightVideoResolutions.set(inflightVideoKey, resolvePromise);
+    return resolvePromise;
   }
 
   return {
@@ -6066,6 +6168,17 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
       return res.status(200).send(pdfBuf);
     }
 
+    const isDirectPlaylistReq = target.pathname.toLowerCase().endsWith('.m3u8') && !isHead && !req.headers.range;
+    const m3u8Key = isDirectPlaylistReq ? `${target.href}::${sk}` : '';
+    if (m3u8Key) {
+      const cachedPlaylist = m3u8RewriteCache.get(m3u8Key);
+      if (cachedPlaylist && Date.now() < cachedPlaylist.expiresAt) {
+        res.status(200);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        return res.send(cachedPlaylist.body);
+      }
+    }
+
     const upstream = await fetchUpstreamMediaWithFallback(target, {
       method: isHead ? 'HEAD' : 'GET',
       range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
@@ -6080,14 +6193,14 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
 
     const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
     const lowerCt = contentType.toLowerCase();
-    const isPlaylistHeader =
+    const isPlaylistResp =
       lowerCt.includes('mpegurl') || target.pathname.toLowerCase().endsWith('.m3u8');
 
     res.setHeader('Cache-Control', 'no-store');
 
     if (isHead) {
       res.status(upstream.status);
-      res.setHeader('Content-Type', isPlaylistHeader ? 'application/vnd.apple.mpegurl; charset=utf-8' : contentType);
+      res.setHeader('Content-Type', isPlaylistResp ? 'application/vnd.apple.mpegurl; charset=utf-8' : contentType);
       const cl = upstream.headers.get('content-length');
       const ar = upstream.headers.get('accept-ranges');
       if (cl) res.setHeader('Content-Length', cl);
@@ -6097,7 +6210,7 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
 
     const contentLengthHeader = Number(upstream.headers.get('content-length') || '0');
     const shouldSniffPlaylist =
-      isPlaylistHeader ||
+      isPlaylistResp ||
       ((lowerCt.startsWith('text/') || lowerCt === 'application/octet-stream') &&
         !looksLikePdf &&
         !req.headers.range &&
@@ -6106,7 +6219,7 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
 
     if (shouldSniffPlaylist) {
       const text = await upstream.text();
-      if (isPlaylistHeader || text.trimStart().startsWith('#EXTM3U')) {
+      if (isPlaylistResp || text.trimStart().startsWith('#EXTM3U')) {
         const baseHref = upstream.url || target.href;
         const skSuffix = sk ? `&sk=${encodeURIComponent(sk)}` : '';
         const rewriteUri = (rawUri: string) => {
@@ -6130,6 +6243,14 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
             return rewriteUri(trimmed);
           })
           .join('\n');
+
+        if (m3u8Key) {
+          if (m3u8RewriteCache.size >= 80) {
+            const oldest = m3u8RewriteCache.keys().next().value;
+            if (oldest) m3u8RewriteCache.delete(oldest);
+          }
+          m3u8RewriteCache.set(m3u8Key, { body: rewritten, expiresAt: Date.now() + 25 * 1000 });
+        }
 
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');

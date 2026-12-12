@@ -51,6 +51,7 @@ interface CourseDetailViewProps {
   isSaved: boolean;
   onToggleSave: (course: Course) => void;
   onPlayVideo: (video: LectureVideo, chapterTitle: string, index: number) => void;
+  onPrefetchVideo?: (video: LectureVideo) => void;
   onViewPdf: (pdf: LecturePdf, chapterTitle: string, index: number) => void;
   onJoinTelegram: () => void;
   onJoinWhatsApp?: () => void;
@@ -203,6 +204,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   isSaved,
   onToggleSave,
   onPlayVideo,
+  onPrefetchVideo,
   onViewPdf,
   onJoinTelegram,
   onJoinWhatsApp,
@@ -449,6 +451,8 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
       <div
         key={`${video.asset}_${indexNum}`}
         onClick={() => onPlayVideo(video, chapterTitle, indexNum)}
+        onMouseEnter={() => onPrefetchVideo?.(video)}
+        onTouchStart={() => onPrefetchVideo?.(video)}
         className={`oled-row rounded-2xl p-2.5 sm:p-3 flex items-stretch gap-3 sm:gap-4 cursor-pointer group ${
           isCurrent ? 'border-amber-400/60 bg-[#15130d]' : ''
         }`}

@@ -40,6 +40,16 @@ const DEVICE_ID_STORAGE_KEY = 'l2r_parmar_device_id';
 
 const courseDetailMemCache = new Map<string, CourseDetailResponse>();
 
+interface CachedVideoResolution {
+  resolvedUrl: string;
+  fallbackUrls: string[];
+  streamType?: ActiveVideoState['streamType'];
+  requiresAuth?: boolean;
+  expiresAt: number;
+}
+const videoResolutionMemCache = new Map<string, CachedVideoResolution>();
+const inflightVideoFetches = new Map<string, Promise<{ ok: boolean; status: number; data: any }>>();
+
 function readCachedCourseDetail(courseId: string): CourseDetailResponse | null {
   const mem = courseDetailMemCache.get(courseId);
   if (mem) return mem;
@@ -1468,6 +1478,57 @@ export default function App() {
   const hasPrev = currentVideoIndex > 0;
   const hasNext = currentVideoIndex >= 0 && currentVideoIndex < allCourseVideos.length - 1;
 
+  const fetchAndCacheVideoStream = useCallback(
+    async (asset: string, title: string, forceRefresh = false): Promise<{ ok: boolean; status: number; data: any }> => {
+      const inflightKey = `${asset}:${forceRefresh ? '1' : '0'}`;
+      const existing = inflightVideoFetches.get(inflightKey);
+      if (existing) return existing;
+
+      const reqPromise = (async () => {
+        const headers = buildAuthHeaders(authToken, currentUser?.userId);
+        const refreshQuery = forceRefresh ? '&refresh=1' : '';
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 14000);
+        try {
+          const res = await fetch(
+            `/api/video?asset=${encodeURIComponent(asset)}&title=${encodeURIComponent(title)}${refreshQuery}`,
+            { credentials: 'include', headers, signal: controller.signal }
+          );
+          const data = await res.json().catch(() => ({}));
+          const resolvedUrl = data?.embed_url || data?.video_url || '';
+          if (res.ok && resolvedUrl) {
+            videoResolutionMemCache.set(asset, {
+              resolvedUrl,
+              fallbackUrls: Array.isArray(data?.fallback_urls) ? data.fallback_urls : [],
+              streamType: data.stream_type,
+              requiresAuth: Boolean(data?.requiresUpstreamAuth),
+              expiresAt: Date.now() + 10 * 60 * 1000
+            });
+          }
+          return { ok: res.ok, status: res.status, data };
+        } finally {
+          window.clearTimeout(timer);
+        }
+      })().finally(() => {
+        inflightVideoFetches.delete(inflightKey);
+      });
+
+      inflightVideoFetches.set(inflightKey, reqPromise);
+      return reqPromise;
+    },
+    [authToken, currentUser?.userId]
+  );
+
+  const prefetchVideoStream = useCallback(
+    (video?: LectureVideo) => {
+      if (!video?.asset) return;
+      const cached = videoResolutionMemCache.get(video.asset);
+      if (cached && Date.now() < cached.expiresAt) return;
+      void fetchAndCacheVideoStream(video.asset, video.title, false).catch(() => null);
+    },
+    [fetchAndCacheVideoStream]
+  );
+
   // Play video lecture strictly inside the app
   const handlePlayVideo = async (
     video: LectureVideo,
@@ -1494,6 +1555,64 @@ export default function App() {
       return;
     }
 
+    const prefetchNextLecture = () => {
+      const idxInCourse = allCourseVideos.findIndex((item) => item.video.asset === video.asset);
+      if (idxInCourse >= 0 && idxInCourse + 1 < allCourseVideos.length) {
+        prefetchVideoStream(allCourseVideos[idxInCourse + 1].video);
+      }
+    };
+
+    const memHit = !forceRefresh ? videoResolutionMemCache.get(video.asset) : undefined;
+    if (memHit && Date.now() < memHit.expiresAt && memHit.resolvedUrl) {
+      const combinedFallbacks = Array.from(
+        new Set([
+          ...memHit.fallbackUrls,
+          ...(video.streamUrl ? [video.streamUrl] : []),
+          ...(Array.isArray(video.fallbackUrls) ? video.fallbackUrls : [])
+        ].filter(Boolean))
+      );
+      setActiveVideo({
+        assetId: video.asset,
+        title: video.title,
+        courseTitle,
+        index,
+        loading: false,
+        videoUrl: memHit.resolvedUrl,
+        embedUrl: memHit.resolvedUrl,
+        fallbackUrls: combinedFallbacks,
+        streamType: memHit.streamType || video.streamType,
+        error: undefined,
+        requiresAuth: memHit.requiresAuth
+      });
+      if (view !== 'course') setShowVideoModal(true);
+      prefetchNextLecture();
+      return;
+    }
+
+    // Instant optimistic start when lecture already carries streamUrl hint (0ms click-to-play)
+    const fallbackHintUrls = Array.isArray(video.fallbackUrls) ? video.fallbackUrls : [];
+    if (!forceRefresh && video.streamUrl) {
+      const combinedHintFallbacks = Array.from(
+        new Set([video.streamUrl, ...fallbackHintUrls].filter(Boolean))
+      );
+      setActiveVideo({
+        assetId: video.asset,
+        title: video.title,
+        courseTitle,
+        index,
+        loading: false,
+        videoUrl: video.streamUrl,
+        embedUrl: video.streamUrl,
+        fallbackUrls: combinedHintFallbacks,
+        streamType: video.streamType,
+        error: undefined,
+        requiresAuth: false
+      });
+      if (view !== 'course') setShowVideoModal(true);
+      prefetchNextLecture();
+      return;
+    }
+
     setActiveVideo({
       assetId: video.asset,
       title: video.title,
@@ -1505,18 +1624,14 @@ export default function App() {
       error: undefined,
       requiresAuth: false
     });
+    if (view !== 'course') {
+      setShowVideoModal(true);
+    }
 
     try {
-      const headers = buildAuthHeaders(authToken, currentUser?.userId);
-      const refreshQuery = forceRefresh ? '&refresh=1' : '';
-      const res = await fetch(
-        `/api/video?asset=${encodeURIComponent(video.asset)}&title=${encodeURIComponent(video.title)}${refreshQuery}`,
-        { credentials: 'include', headers }
-      );
-      const data = await res.json().catch(() => ({}));
+      const { ok, status, data } = await fetchAndCacheVideoStream(video.asset, video.title, forceRefresh);
       const resolvedUrl = data?.embed_url || data?.video_url || '';
 
-      const fallbackHintUrls = Array.isArray(video.fallbackUrls) ? video.fallbackUrls : [];
       const combinedFallbacks = Array.from(
         new Set([
           ...(Array.isArray(data?.fallback_urls) ? data.fallback_urls : []),
@@ -1525,7 +1640,7 @@ export default function App() {
         ].filter(Boolean))
       );
 
-      if (res.ok && resolvedUrl) {
+      if (ok && resolvedUrl) {
         setActiveVideo({
           assetId: video.asset,
           title: video.title,
@@ -1542,6 +1657,7 @@ export default function App() {
         if (view !== 'course') {
           setShowVideoModal(true);
         }
+        prefetchNextLecture();
       } else if (video.streamUrl || fallbackHintUrls.length > 0) {
         const primaryFallback = video.streamUrl || fallbackHintUrls[0];
         setActiveVideo({
@@ -1555,8 +1671,9 @@ export default function App() {
           fallbackUrls: combinedFallbacks,
           streamType: video.streamType,
           error: undefined,
-          requiresAuth: Boolean(data?.requiresAuth || data?.requiresUpstreamAuth || res.status === 401)
+          requiresAuth: Boolean(data?.requiresAuth || data?.requiresUpstreamAuth || status === 401)
         });
+        prefetchNextLecture();
       } else {
         if (data?.tokenExpired && authToken) {
           clearAuthSessionState();
@@ -1572,11 +1689,10 @@ export default function App() {
           error:
             data?.error ||
             'Unable to resolve a playable stream for this lecture right now. Please try again.',
-          requiresAuth: Boolean(data?.requiresAuth || res.status === 401)
+          requiresAuth: Boolean(data?.requiresAuth || status === 401)
         });
       }
     } catch {
-      const fallbackHintUrls = Array.isArray(video.fallbackUrls) ? video.fallbackUrls : [];
       if (video.streamUrl || fallbackHintUrls.length > 0) {
         const primaryFallback = video.streamUrl || fallbackHintUrls[0];
         setActiveVideo({
@@ -2532,6 +2648,7 @@ export default function App() {
             isSaved={savedCourses.some(sc => sc.id === selectedCourse.id)}
             onToggleSave={handleToggleSave}
             onPlayVideo={handlePlayVideo}
+            onPrefetchVideo={prefetchVideoStream}
             onViewPdf={handleViewPdf}
             onJoinTelegram={openTelegramPopup}
             onJoinWhatsApp={openWhatsAppPopup}
