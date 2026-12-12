@@ -118,7 +118,7 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(() => initialSession?.token ?? null);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => Boolean(initialSession));
   const [showLoginModal, setShowLoginModal] = useState<boolean>(false);
-  const [loginMethod, setLoginMethod] = useState<'account' | 'otp' | 'password' | 'pin'>('otp');
+  const [loginMethod, setLoginMethod] = useState<'account' | 'otp' | 'password' | 'pin'>('password');
   const [accountId, setAccountId] = useState<string>('');
   const [phone, setPhone] = useState<string>(() => initialSession?.user.phone ?? '');
   const [identifier, setIdentifier] = useState<string>('');
@@ -1749,8 +1749,22 @@ export default function App() {
                 </div>
               ) : (
                 <>
-                  {/* Method Toggle: Mobile OTP | Password | PIN Login | Account / ID */}
+                  {/* Method Toggle: ID & Password | Mobile OTP | PIN Login | Account / ID */}
                   <div className="bg-[#0d0d10] border border-white/10 rounded-xl p-1 grid grid-cols-4 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMethod('password');
+                        setAuthError('');
+                      }}
+                      className={`min-h-[36px] rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer ${
+                        loginMethod === 'password'
+                          ? 'bg-white text-black'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      ID &amp; Pass
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -1764,20 +1778,6 @@ export default function App() {
                       }`}
                     >
                       Mobile OTP
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoginMethod('password');
-                        setAuthError('');
-                      }}
-                      className={`min-h-[36px] rounded-lg text-[11px] sm:text-xs font-semibold transition cursor-pointer ${
-                        loginMethod === 'password'
-                          ? 'bg-white text-black'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      Password
                     </button>
                     <button
                       type="button"
@@ -1805,7 +1805,7 @@ export default function App() {
                           : 'text-zinc-400 hover:text-white'
                       }`}
                     >
-                      Account / ID
+                      Quick ID
                     </button>
                   </div>
 
@@ -1926,12 +1926,12 @@ export default function App() {
                   ) : loginMethod === 'password' ? (
                     <form onSubmit={handlePasswordLogin} className="space-y-4">
                       <p className="text-xs text-zinc-400 leading-relaxed">
-                        Sign in with your Parmar Academy registered phone or email &amp; password to sync enrolled batches.
+                        Enter your Parmar Academy ID (phone or email) and password. Token, User ID, and all enrolled batches will sync automatically.
                       </p>
 
                       <div>
                         <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                          Mobile Number or Email
+                          Parmar ID (Mobile Number or Email)
                         </label>
                         <div className="relative">
                           <Mail className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -1984,7 +1984,7 @@ export default function App() {
                         ) : (
                           <>
                             <CheckCircle2 className="w-4 h-4" />
-                            <span>Sign In</span>
+                            <span>Sign In &amp; Auto-Sync</span>
                           </>
                         )}
                       </button>

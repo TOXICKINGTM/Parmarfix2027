@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
@@ -921,6 +922,255 @@ async function resolveServerSessionToken(
   }
 }
 
+interface EnvParmarAuthCache {
+  identifier: string;
+  token: string;
+  refreshToken: string;
+  tokenExpiresAt: number;
+  userId: string;
+  deviceId: string;
+  userProfile: SessionUserProfile;
+  loggedInAt: number;
+}
+
+let envParmarAuthCache: EnvParmarAuthCache | null = null;
+let envParmarLoginPromise: Promise<EnvParmarAuthCache | null> | null = null;
+let envParmarSyncStartedForId: string | null = null;
+
+function getEnvParmarCredentials(): {
+  identifier: string;
+  password: string;
+  legacyToken: string | null;
+  legacyUserId: string | null;
+} {
+  const identifier = (
+    process.env.PARMAR_ID ||
+    process.env.PARMAR_EMAIL ||
+    process.env.PARMAR_PHONE ||
+    process.env.PARMAR_USERNAME ||
+    ''
+  ).trim();
+  const password = (process.env.PARMAR_PASSWORD || '').trim();
+  const legacyToken = process.env.PARMAR_TOKEN?.trim() || null;
+  const legacyUserId = process.env.PARMAR_USER_ID?.trim() || null;
+  return { identifier, password, legacyToken, legacyUserId };
+}
+
+async function performParmarPasswordLogin(
+  identifier: string,
+  password: string,
+  clientDeviceId?: unknown
+): Promise<
+  | {
+      ok: true;
+      upstreamToken: string;
+      refreshToken: string;
+      tokenExpiresAt: number;
+      resolvedUserId: string;
+      deviceId: string;
+      userProfile: SessionUserProfile;
+      linkedUsername?: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    }
+> {
+  const cleanIdentifier = identifier.trim();
+  const cleanPassword = password.trim();
+  if (!cleanIdentifier || !cleanPassword) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Please enter your Parmar Academy ID (phone/email) and password.'
+    };
+  }
+
+  const deviceId = getStableDeviceId(cleanIdentifier, clientDeviceId);
+
+  try {
+    const body = new URLSearchParams({
+      email: cleanIdentifier,
+      password: cleanPassword,
+      device_id: deviceId,
+      extra_details: '1'
+    }).toString();
+
+    const upstream = await fetch(`${PARMAR_API_BASE}/post/userLogin`, {
+      method: 'POST',
+      headers: {
+        ...APPX_BASE_HEADERS,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body,
+      signal: AbortSignal.timeout(12000)
+    });
+
+    const json: any = await upstream.json().catch(() => ({}));
+    const data = Array.isArray(json?.data) ? json.data[0] || {} : json?.data || {};
+    const { upstreamToken, refreshToken, tokenExpiresAt } = extractUpstreamTokensFromPayload(json);
+    const rawUserIdCandidate = [
+      data?.userid,
+      data?.user_id,
+      data?.userId,
+      data?.id,
+      extractUserIdFromJwt(upstreamToken),
+      deriveUserIdFromAccount(cleanIdentifier)
+    ].find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+    const resolvedUserId = String(rawUserIdCandidate || deriveUserIdFromAccount(cleanIdentifier)).trim();
+
+    if (upstream.ok && (Number(json?.status) === 200 || json?.success === true) && upstreamToken) {
+      const existingCloudAcc = await getCloudAccountByUserId(resolvedUserId).catch(() => null);
+      const linkedUsername = existingCloudAcc?.username;
+
+      const phone = String(data?.phone || (/^\d{10}$/.test(cleanIdentifier) ? cleanIdentifier : '')).trim();
+      const userProfile: SessionUserProfile = {
+        userid: resolvedUserId,
+        phone: phone || (/^\d{10}$/.test(cleanIdentifier) ? cleanIdentifier : ''),
+        email: String(data?.email || (cleanIdentifier.includes('@') ? cleanIdentifier : '')),
+        name: String(data?.name || data?.username || cleanIdentifier),
+        accountType: 'parmar',
+        ...(linkedUsername ? { username: linkedUsername } : {})
+      };
+
+      return {
+        ok: true,
+        upstreamToken,
+        refreshToken,
+        tokenExpiresAt,
+        resolvedUserId,
+        deviceId,
+        userProfile,
+        ...(linkedUsername ? { linkedUsername } : {})
+      };
+    }
+
+    return {
+      ok: false,
+      status: 401,
+      error: json?.message || json?.msg || 'Invalid Parmar Academy login credentials.'
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      status: 502,
+      error: err?.message || 'Failed to sign in with Parmar Academy.'
+    };
+  }
+}
+
+async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthCache | null> {
+  const { identifier, password, legacyToken, legacyUserId } = getEnvParmarCredentials();
+
+  if (identifier && password) {
+    if (
+      !forceRelogin &&
+      envParmarAuthCache &&
+      envParmarAuthCache.identifier === identifier &&
+      envParmarAuthCache.token &&
+      !isJwtExpired(envParmarAuthCache.token)
+    ) {
+      const exp = extractJwtExpiryMs(envParmarAuthCache.token) ?? envParmarAuthCache.tokenExpiresAt;
+      if (Date.now() < exp - TOKEN_REFRESH_LEAD_MS) {
+        return envParmarAuthCache;
+      }
+    }
+
+    if (envParmarLoginPromise) {
+      return envParmarLoginPromise;
+    }
+
+    envParmarLoginPromise = (async () => {
+      try {
+        const loginRes = await performParmarPasswordLogin(identifier, password);
+        if (!loginRes.ok) {
+          console.warn(`[Auth] Auto-login with PARMAR_ID failed: ${loginRes.error}`);
+          if (envParmarAuthCache && envParmarAuthCache.token && !isJwtExpired(envParmarAuthCache.token)) {
+            return envParmarAuthCache;
+          }
+          return null;
+        }
+
+        await hydrateSyncedDbFromCloud().catch(() => {});
+
+        const { enrolledIds } = await fetchAndRegisterEnrolledCourses(
+          loginRes.upstreamToken,
+          loginRes.resolvedUserId
+        ).catch(() => ({
+          enrolledCourses: [] as NormalizedCourse[],
+          enrolledIds: [] as string[]
+        }));
+
+        await saveCloudAccountTokens({
+          upstreamUserId: loginRes.resolvedUserId,
+          upstreamToken: loginRes.upstreamToken,
+          refreshToken: loginRes.refreshToken,
+          tokenExpiresAt: loginRes.tokenExpiresAt,
+          deviceId: loginRes.deviceId,
+          identifier,
+          ...(loginRes.linkedUsername
+            ? { username: loginRes.linkedUsername, usernameKey: loginRes.linkedUsername.toLowerCase() }
+            : {}),
+          enrolledBatchIds: enrolledIds,
+          user: loginRes.userProfile,
+          updatedAt: Date.now()
+        }).catch(() => false);
+
+        const nextCache: EnvParmarAuthCache = {
+          identifier,
+          token: loginRes.upstreamToken,
+          refreshToken: loginRes.refreshToken,
+          tokenExpiresAt: loginRes.tokenExpiresAt,
+          userId: loginRes.resolvedUserId,
+          deviceId: loginRes.deviceId,
+          userProfile: loginRes.userProfile,
+          loggedInAt: Date.now()
+        };
+        envParmarAuthCache = nextCache;
+
+        if (envParmarSyncStartedForId !== loginRes.resolvedUserId || forceRelogin) {
+          envParmarSyncStartedForId = loginRes.resolvedUserId;
+          syncUserBatchesToStore(loginRes.upstreamToken, loginRes.resolvedUserId).catch(() => {});
+        }
+
+        console.log(
+          `[Auth] Auto-logged in PARMAR_ID (${identifier}) -> UserID ${loginRes.resolvedUserId} (${enrolledIds.length} enrolled batch(es))`
+        );
+        return nextCache;
+      } finally {
+        envParmarLoginPromise = null;
+      }
+    })();
+
+    return envParmarLoginPromise;
+  }
+
+  if (legacyToken) {
+    const resolvedLegacyUserId = legacyUserId || extractUserIdFromJwt(legacyToken) || '';
+    if (resolvedLegacyUserId) {
+      return {
+        identifier: resolvedLegacyUserId,
+        token: legacyToken,
+        refreshToken: '',
+        tokenExpiresAt: extractJwtExpiryMs(legacyToken) ?? Date.now() + 90 * 24 * 60 * 60 * 1000,
+        userId: resolvedLegacyUserId,
+        deviceId: getStableDeviceId(resolvedLegacyUserId),
+        userProfile: {
+          userid: resolvedLegacyUserId,
+          phone: '',
+          email: '',
+          name: `Student (${resolvedLegacyUserId})`,
+          accountType: 'parmar'
+        },
+        loggedInAt: Date.now()
+      };
+    }
+  }
+
+  return null;
+}
+
 async function resolveAuthContext(req: express.Request): Promise<{
   token: string | null;
   userId: string | null;
@@ -934,9 +1184,6 @@ async function resolveAuthContext(req: express.Request): Promise<{
     (await resolveServerSessionToken(bearerToken)) ||
     (await resolveServerSessionToken(cookieToken));
 
-  const envToken = process.env.PARMAR_TOKEN?.trim() || null;
-  const envUserId = process.env.PARMAR_USER_ID?.trim() || null;
-
   const headerUserId = req.headers['x-user-id'];
   const cleanHeaderUserId =
     typeof headerUserId === 'string' && headerUserId.trim() && headerUserId !== 'null'
@@ -947,13 +1194,23 @@ async function resolveAuthContext(req: express.Request): Promise<{
     if (appSession.upstreamToken && appSession.upstreamUserId) {
       await ensureFreshUpstreamToken(appSession).catch(() => false);
     }
-    const upstreamToken = appSession.upstreamToken || envToken;
+    const needEnvFallback = !appSession.upstreamToken || isJwtExpired(appSession.upstreamToken);
+    const envAuth = needEnvFallback ? await ensureEnvParmarAuth(Boolean(appSession.upstreamToken && isJwtExpired(appSession.upstreamToken))) : null;
+    if (envAuth && needEnvFallback) {
+      appSession.upstreamToken = envAuth.token;
+      appSession.refreshToken = envAuth.refreshToken || appSession.refreshToken;
+      appSession.tokenExpiresAt = envAuth.tokenExpiresAt;
+      appSession.upstreamUserId = envAuth.userId;
+      sessionStore.set(appSession.sessionId, appSession);
+    }
+    const upstreamToken = appSession.upstreamToken || envAuth?.token || null;
     const resolvedUserId =
       appSession.upstreamUserId ||
       appSession.userId ||
       cleanHeaderUserId ||
       extractUserIdFromJwt(upstreamToken) ||
-      envUserId;
+      envAuth?.userId ||
+      null;
     return {
       token: upstreamToken,
       userId: resolvedUserId,
@@ -962,8 +1219,9 @@ async function resolveAuthContext(req: express.Request): Promise<{
   }
 
   const directAppxToken = bearerToken && !bearerToken.startsWith('l2r.') ? bearerToken : null;
-  const token = directAppxToken || envToken;
-  const userId = cleanHeaderUserId || extractUserIdFromJwt(token) || envUserId;
+  const envAuth = !directAppxToken ? await ensureEnvParmarAuth() : null;
+  const token = directAppxToken || envAuth?.token || null;
+  const userId = cleanHeaderUserId || extractUserIdFromJwt(token) || envAuth?.userId || null;
 
   return { token, userId, appSession: null };
 }
@@ -980,8 +1238,8 @@ function extractAuthContext(req: express.Request): {
   const appSession =
     verifyServerSessionToken(bearerToken) || verifyServerSessionToken(cookieToken);
 
-  const envToken = process.env.PARMAR_TOKEN?.trim() || null;
-  const envUserId = process.env.PARMAR_USER_ID?.trim() || null;
+  const envToken = envParmarAuthCache?.token || process.env.PARMAR_TOKEN?.trim() || null;
+  const envUserId = envParmarAuthCache?.userId || process.env.PARMAR_USER_ID?.trim() || null;
 
   const headerUserId = req.headers['x-user-id'];
   const cleanHeaderUserId =
@@ -4616,15 +4874,16 @@ app.post('/api/auth/account', async (req, res) => {
   const isEmailLike = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawAccount);
   const resolvedUserId = deriveUserIdFromAccount(rawAccount);
 
-  const envToken = process.env.PARMAR_TOKEN?.trim() || null;
-  const envUserId = process.env.PARMAR_USER_ID?.trim() || null;
+  const envAuth = await ensureEnvParmarAuth();
+  const envToken = envAuth?.token || null;
+  const envUserId = envAuth?.userId || null;
 
   const userProfile: SessionUserProfile = {
     userid: resolvedUserId,
     phone: isPhoneLike ? digits : '',
     email: isEmailLike ? rawAccount : '',
     name: displayNameInput || (isPhoneLike ? `Student (${digits.slice(-4)})` : rawAccount),
-    accountType: 'account'
+    accountType: envToken ? 'parmar' : 'account'
   };
 
   const session = issueServerSession({
@@ -4795,126 +5054,82 @@ app.post('/api/auth/verify-otp', async (req, res) => {
   }
 });
 
-// 3. Auth: Parmar Academy Email/Mobile + Password Login & immediately unlock ALL enrolled batches + trigger background pre-cache
+// 3. Auth: Parmar Academy ID (Phone/Email) + Password Login & immediately unlock ALL enrolled batches + trigger background pre-cache
 app.post('/api/auth/login', async (req, res) => {
   if (!verifyMutationOrigin(req)) {
     return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
   }
 
-  const identifier = String(req.body?.identifier || req.body?.email || req.body?.mobile || '').trim();
+  const identifier = String(
+    req.body?.identifier || req.body?.id || req.body?.email || req.body?.mobile || ''
+  ).trim();
   const password = String(req.body?.password || '').trim();
   if (!identifier || !password) {
     return res.status(400).json({
       success: false,
-      error: 'Please enter your Parmar Academy phone/email and password.'
+      error: 'Please enter your Parmar Academy ID (phone/email) and password.'
     });
   }
 
-  const deviceId = getStableDeviceId(identifier, req.body?.deviceId);
-
-  try {
-    const body = new URLSearchParams({
-      email: identifier,
-      password,
-      device_id: deviceId,
-      extra_details: '1'
-    }).toString();
-
-    const upstream = await fetch(`${PARMAR_API_BASE}/post/userLogin`, {
-      method: 'POST',
-      headers: {
-        ...APPX_BASE_HEADERS,
-        'Content-Type': 'application/x-www-form-urlencoded'
-      },
-      body,
-      signal: AbortSignal.timeout(10000)
-    });
-
-    const json: any = await upstream.json().catch(() => ({}));
-    const data = Array.isArray(json?.data) ? json.data[0] || {} : json?.data || {};
-    const { upstreamToken, refreshToken, tokenExpiresAt } = extractUpstreamTokensFromPayload(json);
-    const rawUserIdCandidate = [
-      data?.userid,
-      data?.user_id,
-      data?.userId,
-      data?.id,
-      extractUserIdFromJwt(upstreamToken),
-      deriveUserIdFromAccount(identifier)
-    ].find((v) => v !== undefined && v !== null && String(v).trim() !== '');
-    const resolvedUserId = String(rawUserIdCandidate || deriveUserIdFromAccount(identifier)).trim();
-
-    if (upstream.ok && (Number(json?.status) === 200 || json?.success === true) && upstreamToken) {
-      const existingCloudAcc = await getCloudAccountByUserId(resolvedUserId).catch(() => null);
-      const linkedUsername = existingCloudAcc?.username;
-
-      const phone = String(data?.phone || (/^\d{10}$/.test(identifier) ? identifier : '')).trim();
-      const userProfile: SessionUserProfile = {
-        userid: resolvedUserId,
-        phone: phone || (/^\d{10}$/.test(identifier) ? identifier : ''),
-        email: String(data?.email || (identifier.includes('@') ? identifier : '')),
-        name: String(data?.name || data?.username || identifier),
-        accountType: 'parmar',
-        ...(linkedUsername ? { username: linkedUsername } : {})
-      };
-
-      await hydrateSyncedDbFromCloud().catch(() => {});
-
-      const { enrolledIds } = await fetchAndRegisterEnrolledCourses(upstreamToken, resolvedUserId).catch(() => ({
-        enrolledCourses: [],
-        enrolledIds: []
-      }));
-
-      await saveCloudAccountTokens({
-        upstreamUserId: resolvedUserId,
-        upstreamToken,
-        refreshToken,
-        tokenExpiresAt,
-        deviceId,
-        identifier,
-        ...(linkedUsername ? { username: linkedUsername, usernameKey: linkedUsername.toLowerCase() } : {}),
-        enrolledBatchIds: enrolledIds,
-        user: userProfile,
-        updatedAt: Date.now()
-      }).catch(() => false);
-
-      const session = issueServerSession({
-        userId: resolvedUserId,
-        user: userProfile,
-        upstreamToken,
-        refreshToken,
-        tokenExpiresAt,
-        deviceId,
-        username: linkedUsername,
-        upstreamUserId: resolvedUserId
-      });
-      await persistSessionToCloud(session);
-
-      const courses = await getAllMergedCourses(upstreamToken, resolvedUserId).catch(() => []);
-      syncUserBatchesToStore(upstreamToken, resolvedUserId).catch(() => {});
-      setSessionCookie(req, res, session.sessionToken);
-
-      return res.json({
-        success: true,
-        token: session.sessionToken,
-        userId: session.userId,
-        user: session.user,
-        pinConfigured: Boolean(linkedUsername),
-        enrolledCount: enrolledIds.length,
-        enrolledBatchIds: enrolledIds,
-        courses
-      });
-    }
-
-    return res.status(401).json({
+  const loginRes = await performParmarPasswordLogin(identifier, password, req.body?.deviceId);
+  if (!loginRes.ok) {
+    return res.status(loginRes.status).json({
       success: false,
-      error: json?.message || json?.msg || 'Invalid Parmar Academy login credentials.'
-    });
-  } catch (err: any) {
-    return res.status(502).json({
-      success: false,
-      error: err?.message || 'Failed to sign in with Parmar Academy.'
+      error: loginRes.error
     });
   }
+
+  await hydrateSyncedDbFromCloud().catch(() => {});
+
+  const { enrolledIds } = await fetchAndRegisterEnrolledCourses(
+    loginRes.upstreamToken,
+    loginRes.resolvedUserId
+  ).catch(() => ({
+    enrolledCourses: [] as NormalizedCourse[],
+    enrolledIds: [] as string[]
+  }));
+
+  await saveCloudAccountTokens({
+    upstreamUserId: loginRes.resolvedUserId,
+    upstreamToken: loginRes.upstreamToken,
+    refreshToken: loginRes.refreshToken,
+    tokenExpiresAt: loginRes.tokenExpiresAt,
+    deviceId: loginRes.deviceId,
+    identifier,
+    ...(loginRes.linkedUsername
+      ? { username: loginRes.linkedUsername, usernameKey: loginRes.linkedUsername.toLowerCase() }
+      : {}),
+    enrolledBatchIds: enrolledIds,
+    user: loginRes.userProfile,
+    updatedAt: Date.now()
+  }).catch(() => false);
+
+  const session = issueServerSession({
+    userId: loginRes.resolvedUserId,
+    user: loginRes.userProfile,
+    upstreamToken: loginRes.upstreamToken,
+    refreshToken: loginRes.refreshToken,
+    tokenExpiresAt: loginRes.tokenExpiresAt,
+    deviceId: loginRes.deviceId,
+    username: loginRes.linkedUsername,
+    upstreamUserId: loginRes.resolvedUserId
+  });
+  await persistSessionToCloud(session);
+
+  const courses = await getAllMergedCourses(loginRes.upstreamToken, loginRes.resolvedUserId).catch(() => []);
+  syncUserBatchesToStore(loginRes.upstreamToken, loginRes.resolvedUserId).catch(() => {});
+  setSessionCookie(req, res, session.sessionToken);
+
+  return res.json({
+    success: true,
+    token: session.sessionToken,
+    userId: session.userId,
+    user: session.user,
+    pinConfigured: Boolean(loginRes.linkedUsername),
+    enrolledCount: enrolledIds.length,
+    enrolledBatchIds: enrolledIds,
+    courses
+  });
 });
 
 // 3b. Auth: Save or Update Username + PIN mapped to saved cloud tokens (no OTP needed on future deploys)
@@ -5122,14 +5337,39 @@ app.post('/api/auth/pin-login', async (req, res) => {
   }
 });
 
-// 4. Auth: Validate & restore active 1-year cloud session (with auto-refresh) or auto-issue guest student session
+// 4. Auth: Validate & restore active 1-year cloud session (with auto-refresh) or auto-issue Parmar/guest session
 app.get('/api/auth/session', async (req, res) => {
   await hydrateSyncedDbFromCloud().catch(() => {});
+  const bearerToken = extractRequestBearerToken(req);
+  const directAppxToken = bearerToken && !bearerToken.startsWith('l2r.') ? bearerToken : null;
   const { token, userId, appSession } = await resolveAuthContext(req);
-  if (!appSession && !token) {
-    const envToken = process.env.PARMAR_TOKEN?.trim() || null;
-    const envUserId = process.env.PARMAR_USER_ID?.trim() || null;
-    const guestId = envUserId || `stu_${crypto.randomBytes(6).toString('hex')}`;
+  if (!appSession && !directAppxToken) {
+    const envAuth = await ensureEnvParmarAuth();
+    if (envAuth?.token && envAuth?.userId) {
+      const autoSession = issueServerSession({
+        userId: envAuth.userId,
+        user: envAuth.userProfile,
+        upstreamToken: envAuth.token,
+        refreshToken: envAuth.refreshToken,
+        tokenExpiresAt: envAuth.tokenExpiresAt,
+        deviceId: envAuth.deviceId,
+        upstreamUserId: envAuth.userId
+      });
+      await persistSessionToCloud(autoSession);
+      setSessionCookie(req, res, autoSession.sessionToken);
+      return res.json({
+        authenticated: true,
+        valid: true,
+        expired: false,
+        isGuest: false,
+        autoAuthenticated: true,
+        token: autoSession.sessionToken,
+        userId: autoSession.userId,
+        user: autoSession.user
+      });
+    }
+
+    const guestId = `stu_${crypto.randomBytes(6).toString('hex')}`;
     const guestProfile: SessionUserProfile = {
       userid: guestId,
       phone: '',
@@ -5140,8 +5380,7 @@ app.get('/api/auth/session', async (req, res) => {
     const guestSession = issueServerSession({
       userId: guestId,
       user: guestProfile,
-      upstreamToken: envToken,
-      upstreamUserId: envUserId || guestId
+      upstreamUserId: guestId
     });
     await persistSessionToCloud(guestSession);
     setSessionCookie(req, res, guestSession.sessionToken);
@@ -5149,7 +5388,7 @@ app.get('/api/auth/session', async (req, res) => {
       authenticated: true,
       valid: true,
       expired: false,
-      isGuest: !envToken,
+      isGuest: true,
       token: guestSession.sessionToken,
       userId: guestSession.userId,
       user: guestSession.user
@@ -5157,8 +5396,32 @@ app.get('/api/auth/session', async (req, res) => {
   }
 
   if (appSession) {
+    if (appSession.user.accountType === 'account') {
+      const envAuth = await ensureEnvParmarAuth();
+      if (envAuth?.token && envAuth?.userId) {
+        appSession.upstreamToken = envAuth.token;
+        appSession.refreshToken = envAuth.refreshToken;
+        appSession.tokenExpiresAt = envAuth.tokenExpiresAt;
+        appSession.deviceId = envAuth.deviceId;
+        appSession.upstreamUserId = envAuth.userId;
+        appSession.user = envAuth.userProfile;
+        sessionStore.set(appSession.sessionId, appSession);
+        await persistSessionToCloud(appSession);
+      }
+    }
+
     if (appSession.upstreamToken && isJwtExpired(appSession.upstreamToken)) {
-      await ensureFreshUpstreamToken(appSession, true).catch(() => false);
+      const refreshed = await ensureFreshUpstreamToken(appSession, true).catch(() => false);
+      if (!refreshed) {
+        const envAuth = await ensureEnvParmarAuth(true);
+        if (envAuth?.token && envAuth.userId === appSession.upstreamUserId) {
+          appSession.upstreamToken = envAuth.token;
+          appSession.refreshToken = envAuth.refreshToken;
+          appSession.tokenExpiresAt = envAuth.tokenExpiresAt;
+          sessionStore.set(appSession.sessionId, appSession);
+          await persistSessionToCloud(appSession);
+        }
+      }
     }
 
     if (appSession.upstreamToken && appSession.upstreamUserId && !isJwtExpired(appSession.upstreamToken)) {
@@ -5174,7 +5437,17 @@ app.get('/api/auth/session', async (req, res) => {
 
         const payload: any = await upstream.json().catch(() => null);
         if (upstream.status === 401 || Number(payload?.status) === 401) {
-          await ensureFreshUpstreamToken(appSession, true).catch(() => false);
+          const refreshed = await ensureFreshUpstreamToken(appSession, true).catch(() => false);
+          if (!refreshed) {
+            const envAuth = await ensureEnvParmarAuth(true);
+            if (envAuth?.token && envAuth.userId === appSession.upstreamUserId) {
+              appSession.upstreamToken = envAuth.token;
+              appSession.refreshToken = envAuth.refreshToken;
+              appSession.tokenExpiresAt = envAuth.tokenExpiresAt;
+              sessionStore.set(appSession.sessionId, appSession);
+              await persistSessionToCloud(appSession);
+            }
+          }
         }
       } catch {
         // Keep active 1-year cloud session when upstream check is temporarily unreachable
@@ -5742,7 +6015,9 @@ async function startServer() {
     });
   }
 
-  hydrateSyncedDbFromCloud().catch(() => {});
+  hydrateSyncedDbFromCloud()
+    .then(() => ensureEnvParmarAuth())
+    .catch(() => {});
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`L2R STUDY Parmar Academy Server running on http://0.0.0.0:${PORT}`);
   });
