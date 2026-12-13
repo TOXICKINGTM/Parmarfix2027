@@ -35,7 +35,7 @@ import { Footer } from './components/Footer';
 import { LiveClassesView, DailyUpdatesView } from './components/LiveUpdatesView';
 
 const SYNCED_CATALOG_SNAPSHOT_KEY = 'l2r_synced_batches_snapshot';
-const COURSE_DETAIL_CACHE_KEY = 'l2r_course_detail_cache_v1';
+const COURSE_DETAIL_CACHE_KEY = 'l2r_course_detail_cache_v2';
 const DEVICE_ID_STORAGE_KEY = 'l2r_parmar_device_id';
 
 const courseDetailMemCache = new Map<string, CourseDetailResponse>();
@@ -112,6 +112,9 @@ function buildAuthHeaders(token: string | null, userId?: string | null): Record<
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest'
   };
+  if (typeof window !== 'undefined' && window.location?.host) {
+    headers['X-Client-Host'] = window.location.host;
+  }
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -453,8 +456,8 @@ export default function App() {
         setCurrentUser(user);
         setPhone(user.phone);
         setAuthStep('success');
-        await syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId);
         setShowLoginModal(false);
+        syncEnrolledBatchesAfterLogin(resolvedToken, resolvedUserId).catch(() => {});
       } else {
         setAuthError('Unexpected response while generating session credentials.');
       }
@@ -1865,13 +1868,11 @@ export default function App() {
                     L2R STUDY · PARMAR ACADEMY
                   </span>
                   <h3 className="text-lg font-bold text-white font-heading">
-                    {syncingBatches
-                      ? 'Syncing Batches...'
-                      : currentUser && isAuthenticated && authToken
-                        ? 'Student Profile'
-                        : authStep === 'otp' && loginMethod === 'otp'
-                          ? 'Verify OTP'
-                          : 'Parmar Academy Login'}
+                    {currentUser && isAuthenticated && authToken
+                      ? 'Student Profile'
+                      : authStep === 'otp' && loginMethod === 'otp'
+                        ? 'Verify OTP'
+                        : 'Parmar Academy Login'}
                   </h3>
                 </div>
               </div>
@@ -1879,24 +1880,7 @@ export default function App() {
 
             {/* Modal Content */}
             <div className="p-6 space-y-5">
-              {syncingBatches ? (
-                <div className="text-center space-y-4 py-6">
-                  <div className="w-12 h-12 mx-auto border-2 border-amber-400/30 border-t-amber-400 rounded-full animate-spin" />
-                  <div>
-                    <h4 className="text-base font-semibold text-white">Extracting &amp; Saving Batches</h4>
-                    <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed">
-                      {syncStatusText || 'Fetching enrolled folders, video streams, and PDF notes into permanent storage...'}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowLoginModal(false)}
-                    className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs cursor-pointer"
-                  >
-                    Continue in Background
-                  </button>
-                </div>
-              ) : currentUser && isAuthenticated && authToken ? (
+              {currentUser && isAuthenticated && authToken ? (
                 <div className="text-center space-y-4 py-2">
                   <div className="w-14 h-14 mx-auto rounded-full bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
                     <CheckCircle2 className="w-7 h-7" />
@@ -1996,14 +1980,15 @@ export default function App() {
                     </button>
                     <button
                       onClick={() => {
-                        if (authToken) {
+                        if (authToken && !syncingBatches) {
                           syncEnrolledBatchesAfterLogin(authToken, currentUser.userId);
                         }
                       }}
-                      className="py-2.5 px-4 rounded-xl font-medium text-xs text-amber-300 hover:text-amber-200 bg-[#221a09] border border-[#4a3810] flex items-center gap-1.5 transition cursor-pointer"
+                      disabled={syncingBatches}
+                      className="py-2.5 px-4 rounded-xl font-medium text-xs text-amber-300 hover:text-amber-200 bg-[#221a09] border border-[#4a3810] flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Re-Sync Batches</span>
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingBatches ? 'animate-spin' : ''}`} />
+                      <span>{syncingBatches ? 'Syncing in Background...' : 'Re-Sync Batches'}</span>
                     </button>
                     <button
                       onClick={handleLogout}
@@ -2560,17 +2545,6 @@ export default function App() {
                   <span>Resume</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
-              </div>
-            )}
-
-            {syncingBatches && (
-              <div className="p-3.5 rounded-2xl bg-[#141108] border border-amber-500/30 flex items-center justify-between gap-3 text-xs text-amber-200">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0" />
-                  <span className="truncate">
-                    {syncStatusText || 'Caching batch folders, lectures & PDFs in background... You can open any batch right now.'}
-                  </span>
-                </div>
               </div>
             )}
 

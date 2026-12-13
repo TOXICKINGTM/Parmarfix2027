@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import {
   saveCloudAccountTokens,
   getCloudAccountByUserId,
+  getCloudAccountByIdentifier,
   getCloudPinAccount,
   saveCloudPinAccount,
   saveCloudSession,
@@ -39,6 +40,205 @@ const APPX_DEFAULT_IV = Buffer.from('fedcba9876543210', 'utf8');
 const SESSION_COOKIE_NAME = 'l2r_sid';
 const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const STREAM_SEAL_KEY = crypto.createHash('sha256').update(`l2r-stream-seal:${SESSION_SECRET}`).digest();
+
+interface ClientGuardBinding {
+  uaHash: string;
+  host: string;
+}
+
+const clientGuardContext = new AsyncLocalStorage<ClientGuardBinding>();
+
+const STATIC_ALLOWED_HOSTS: Set<string> = (() => {
+  const hosts = new Set<string>();
+  const addUrlOrHost = (raw?: string) => {
+    const clean = normalizeHostHeader(raw);
+    if (!clean) return;
+    hosts.add(clean);
+    if (clean.startsWith('ais-dev-')) {
+      hosts.add(`ais-pre-${clean.slice('ais-dev-'.length)}`);
+    } else if (clean.startsWith('ais-pre-')) {
+      hosts.add(`ais-dev-${clean.slice('ais-pre-'.length)}`);
+    }
+  };
+  addUrlOrHost(process.env.APP_URL);
+  addUrlOrHost(process.env.VERCEL_URL);
+  addUrlOrHost(process.env.URL);
+  addUrlOrHost(process.env.SITE_URL);
+  return hosts;
+})();
+
+function normalizeHostHeader(raw: unknown): string {
+  const first = String(raw || '').split(',')[0].trim().toLowerCase();
+  return first.replace(/^https?:\/\//i, '').split('/')[0].trim();
+}
+
+function getAllowedAppHosts(req: express.Request): Set<string> {
+  const allowed = new Set<string>(STATIC_ALLOWED_HOSTS);
+  const host = normalizeHostHeader(req.headers.host);
+  const fwdHost = normalizeHostHeader(req.headers['x-forwarded-host']);
+
+  if (STATIC_ALLOWED_HOSTS.size > 0) {
+    // Allow internal localhost sidecar host when behind AI Studio proxy
+    if (host && /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host)) {
+      allowed.add(host);
+    }
+  } else {
+    if (host) allowed.add(host);
+    if (fwdHost) allowed.add(fwdHost);
+  }
+  return allowed;
+}
+
+function getRequestExpectedHost(req: express.Request): string {
+  const fwdHost = normalizeHostHeader(req.headers['x-forwarded-host']);
+  const host = normalizeHostHeader(req.headers.host);
+  return fwdHost || host;
+}
+
+function getClientUaHash(req: express.Request): string {
+  const ua = String(req.headers['user-agent'] || '').trim();
+  if (!ua) return '';
+  return crypto.createHash('sha256').update(ua).digest('hex').slice(0, 16);
+}
+
+function extractClientBinding(req: express.Request): ClientGuardBinding {
+  const allowed = getAllowedAppHosts(req);
+  const clientHost = normalizeHostHeader(req.headers['x-client-host']);
+  const expected = getRequestExpectedHost(req);
+  const boundHost = clientHost && allowed.has(clientHost) ? clientHost : expected;
+  return {
+    uaHash: getClientUaHash(req),
+    host: boundHost
+  };
+}
+
+function sealStreamProxyUrl(
+  rawUrl: string,
+  options?: { sk?: string; res?: string; ext?: string; ttlMs?: number }
+): string {
+  const binding = clientGuardContext.getStore();
+  const payload = JSON.stringify({
+    u: rawUrl,
+    ...(options?.sk ? { k: options.sk } : {}),
+    ...(binding?.uaHash ? { ua: binding.uaHash } : {}),
+    ...(binding?.host ? { h: binding.host } : {}),
+    exp: Date.now() + (options?.ttlMs ?? 4 * 60 * 60 * 1000)
+  });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', STREAM_SEAL_KEY, iv);
+  const enc = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  const pt = Buffer.concat([iv, tag, enc]).toString('base64url');
+
+  const params = new URLSearchParams();
+  if (options?.res) params.set('res', options.res);
+  if (options?.ext) params.set('ext', options.ext);
+  params.set('pt', pt);
+  return `/api/stream-proxy?${params.toString()}`;
+}
+
+function unsealStreamProxyToken(
+  token: string
+): { url: string; sk?: string; uaHash?: string; host?: string; exp: number } | null {
+  try {
+    const raw = Buffer.from(token, 'base64url');
+    if (raw.length < 29) return null;
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const enc = raw.subarray(28);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', STREAM_SEAL_KEY, iv);
+    decipher.setAuthTag(tag);
+    const jsonStr = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(jsonStr);
+    if (!parsed || typeof parsed.u !== 'string' || typeof parsed.exp !== 'number') return null;
+    if (Date.now() > parsed.exp) return null;
+    return {
+      url: parsed.u,
+      ...(typeof parsed.k === 'string' && parsed.k ? { sk: parsed.k } : {}),
+      ...(typeof parsed.ua === 'string' && parsed.ua ? { uaHash: parsed.ua } : {}),
+      ...(typeof parsed.h === 'string' && parsed.h ? { host: parsed.h } : {}),
+      exp: parsed.exp
+    };
+  } catch {
+    return null;
+  }
+}
+
+function verifyAntiProxyRequest(
+  req: express.Request,
+  options?: { requireClientHost?: boolean }
+): { ok: boolean; status: number; reason?: string } {
+  const allowedHosts = getAllowedAppHosts(req);
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  const secFetchMode = String(req.headers['sec-fetch-mode'] || '').trim().toLowerCase();
+
+  if (secFetchSite === 'cross-site') {
+    return { ok: false, status: 403, reason: 'Cross-site proxy access is blocked.' };
+  }
+  if (secFetchMode === 'navigate') {
+    return { ok: false, status: 403, reason: 'Direct navigation to protected media is disabled.' };
+  }
+
+  // Reject explicit third-party edge/worker proxy forwarding headers
+  if (
+    req.headers['cf-worker'] ||
+    req.headers['x-proxy-url'] ||
+    req.headers['x-proxy-by'] ||
+    req.headers['x-rewrite-url']
+  ) {
+    return { ok: false, status: 403, reason: 'External proxy relay is blocked.' };
+  }
+
+  const originHeader = String(req.headers.origin || '').trim();
+  if (originHeader && originHeader !== 'null') {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
+        return { ok: false, status: 403, reason: 'Cross-origin access is blocked.' };
+      }
+    } catch {
+      return { ok: false, status: 403, reason: 'Invalid origin header.' };
+    }
+  } else if (originHeader === 'null') {
+    return { ok: false, status: 403, reason: 'Sandboxed origin is blocked.' };
+  }
+
+  const refererHeader = String(req.headers.referer || '').trim();
+  let hasValidReferer = false;
+  if (refererHeader) {
+    try {
+      const refHost = new URL(refererHeader).host.toLowerCase();
+      if (allowedHosts.size > 0 && !allowedHosts.has(refHost)) {
+        return { ok: false, status: 403, reason: 'External hotlink referer is blocked.' };
+      }
+      hasValidReferer = allowedHosts.has(refHost);
+    } catch {
+      return { ok: false, status: 403, reason: 'Invalid referer header.' };
+    }
+  }
+
+  const clientHost = normalizeHostHeader(req.headers['x-client-host']);
+  if (clientHost && allowedHosts.size > 0 && !allowedHosts.has(clientHost)) {
+    return { ok: false, status: 403, reason: 'Reverse proxy host mismatch blocked.' };
+  }
+
+  if (options?.requireClientHost && (!clientHost || (allowedHosts.size > 0 && !allowedHosts.has(clientHost)))) {
+    return { ok: false, status: 403, reason: 'Direct API scraping or proxying is blocked.' };
+  }
+
+  // Require real same-origin browser context (blocks curl, bots, VLC, and header-stripping proxies)
+  const hasBrowserSameOrigin =
+    secFetchSite === 'same-origin' ||
+    secFetchSite === 'same-site' ||
+    hasValidReferer ||
+    Boolean(clientHost && allowedHosts.has(clientHost));
+  if (!hasBrowserSameOrigin) {
+    return { ok: false, status: 403, reason: 'Proxy or non-browser media access is blocked.' };
+  }
+
+  return { ok: true, status: 200 };
+}
 
 const DATA_DIR = path.resolve(__dirname, 'data');
 const SYNCED_DB_PATH = path.resolve(DATA_DIR, 'synced_batches.json');
@@ -52,6 +252,9 @@ const APPX_BASE_HEADERS: Record<string, string> = {
 };
 
 app.use(express.json({ limit: '4mb' }));
+app.use((req, _res, next) => {
+  clientGuardContext.run(extractClientBinding(req), next);
+});
 
 interface NormalizedCourse {
   id: string;
@@ -1069,6 +1272,59 @@ async function performParmarPasswordLogin(
   }
 }
 
+let envParmarLoginBlockedUntil = 0;
+
+function getEnvParmarDiskCachePath(): string {
+  return path.resolve(__dirname, 'data', 'env_parmar_auth.json');
+}
+
+function readEnvParmarDiskState(identifier: string): {
+  cache: EnvParmarAuthCache | null;
+  blockedUntil: number;
+} {
+  try {
+    const filePath = getEnvParmarDiskCachePath();
+    if (!fs.existsSync(filePath)) return { cache: null, blockedUntil: 0 };
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return { cache: null, blockedUntil: 0 };
+    const cleanId = identifier.trim().toLowerCase();
+    const rawId = String(raw.identifier || '').trim().toLowerCase();
+    if (rawId && rawId !== cleanId) return { cache: null, blockedUntil: 0 };
+    const blockedUntil = Number(raw.blockedUntil || 0);
+    const cache =
+      raw.cache &&
+      typeof raw.cache.token === 'string' &&
+      raw.cache.token &&
+      !isJwtExpired(raw.cache.token)
+        ? (raw.cache as EnvParmarAuthCache)
+        : null;
+    return {
+      cache,
+      blockedUntil: Number.isFinite(blockedUntil) && blockedUntil > Date.now() ? blockedUntil : 0
+    };
+  } catch {
+    return { cache: null, blockedUntil: 0 };
+  }
+}
+
+function writeEnvParmarDiskState(
+  identifier: string,
+  cache: EnvParmarAuthCache | null,
+  blockedUntil = 0
+): void {
+  try {
+    const filePath = getEnvParmarDiskCachePath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({ identifier, cache, blockedUntil, updatedAt: Date.now() }),
+      'utf8'
+    );
+  } catch {
+    // ignore disk write errors
+  }
+}
+
 async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthCache | null> {
   const { identifier, password, legacyToken, legacyUserId } = getEnvParmarCredentials();
 
@@ -1092,15 +1348,80 @@ async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthC
 
     envParmarLoginPromise = (async () => {
       try {
-        const loginRes = await performParmarPasswordLogin(identifier, password);
-        if (!loginRes.ok) {
-          console.warn(`[Auth] Auto-login with PARMAR_ID failed: ${loginRes.error}`);
+        const diskState = readEnvParmarDiskState(identifier);
+        if (diskState.blockedUntil > envParmarLoginBlockedUntil) {
+          envParmarLoginBlockedUntil = diskState.blockedUntil;
+        }
+
+        // 1. Reuse persisted local disk token across server restarts without calling /post/userLogin
+        if (!forceRelogin && diskState.cache) {
+          envParmarAuthCache = diskState.cache;
+          if (envParmarSyncStartedForId !== diskState.cache.userId) {
+            envParmarSyncStartedForId = diskState.cache.userId;
+            syncUserBatchesToStore(diskState.cache.token, diskState.cache.userId).catch(() => {});
+          }
+          return diskState.cache;
+        }
+
+        // 2. Reuse persisted Firebase cloud token across cold boots without triggering Parmar device limit
+        if (!forceRelogin) {
+          const cloudAcc = await getCloudAccountByIdentifier(identifier).catch(() => null);
+          if (cloudAcc?.upstreamToken && !isJwtExpired(cloudAcc.upstreamToken)) {
+            const restoredCache: EnvParmarAuthCache = {
+              identifier,
+              token: cloudAcc.upstreamToken,
+              refreshToken: cloudAcc.refreshToken || '',
+              tokenExpiresAt:
+                cloudAcc.tokenExpiresAt ||
+                extractJwtExpiryMs(cloudAcc.upstreamToken) ||
+                Date.now() + 90 * 24 * 60 * 60 * 1000,
+              userId: cloudAcc.upstreamUserId,
+              deviceId: cloudAcc.deviceId || getStableDeviceId(identifier),
+              userProfile: cloudAcc.user || {
+                userid: cloudAcc.upstreamUserId,
+                phone: '',
+                email: identifier.includes('@') ? identifier : '',
+                name: identifier,
+                accountType: 'parmar'
+              },
+              loggedInAt: cloudAcc.updatedAt || Date.now()
+            };
+            envParmarAuthCache = restoredCache;
+            writeEnvParmarDiskState(identifier, restoredCache, 0);
+            if (envParmarSyncStartedForId !== restoredCache.userId) {
+              envParmarSyncStartedForId = restoredCache.userId;
+              syncUserBatchesToStore(restoredCache.token, restoredCache.userId).catch(() => {});
+            }
+            console.log(
+              `[Auth] Restored persisted Parmar session for ${identifier} -> UserID ${restoredCache.userId}`
+            );
+            return restoredCache;
+          }
+        }
+
+        // 3. Respect cooldown if Parmar upstream blocked logins (prevents hammering /post/userLogin)
+        if (envParmarLoginBlockedUntil > Date.now()) {
           if (envParmarAuthCache && envParmarAuthCache.token && !isJwtExpired(envParmarAuthCache.token)) {
             return envParmarAuthCache;
           }
           return null;
         }
 
+        const loginRes = await performParmarPasswordLogin(identifier, password);
+        if (!loginRes.ok) {
+          const isDeviceBlocked = /too many devices|blocked|limit/i.test(loginRes.error || '');
+          const cooldownMs = isDeviceBlocked ? 60 * 60 * 1000 : 2 * 60 * 1000;
+          envParmarLoginBlockedUntil = Date.now() + cooldownMs;
+          const preservedCache =
+            envParmarAuthCache && envParmarAuthCache.token && !isJwtExpired(envParmarAuthCache.token)
+              ? envParmarAuthCache
+              : diskState.cache;
+          writeEnvParmarDiskState(identifier, preservedCache, envParmarLoginBlockedUntil);
+          console.log(`[Auth] Parmar auto-login paused (${loginRes.error}); using cached batches.`);
+          return preservedCache || null;
+        }
+
+        envParmarLoginBlockedUntil = 0;
         await hydrateSyncedDbFromCloud().catch(() => {});
 
         const { enrolledIds } = await fetchAndRegisterEnrolledCourses(
@@ -1137,6 +1458,7 @@ async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthC
           loggedInAt: Date.now()
         };
         envParmarAuthCache = nextCache;
+        writeEnvParmarDiskState(identifier, nextCache, 0);
 
         if (envParmarSyncStartedForId !== loginRes.resolvedUserId || forceRelogin) {
           envParmarSyncStartedForId = loginRes.resolvedUserId;
@@ -1593,6 +1915,15 @@ function extractCandidatesFromAppxItem(item: any): ResolvedStreamCandidate[] {
   return candidates;
 }
 
+function extractResHintForClient(rawUrl: string, qualityLabel?: string): string | undefined {
+  const pathMatch = rawUrl.match(/\/(144|240|360|480|720|1080)p(?:\/|$|\?)/i);
+  if (pathMatch) return pathMatch[1];
+  const tokenMatch = rawUrl.match(/(?:^|[/_.-])(144|240|360|480|720|1080)p(?:\b|[._-])/i);
+  if (tokenMatch) return tokenMatch[1];
+  const labelMatch = String(qualityLabel || '').match(/\b(144|240|360|480|720|1080)\b/);
+  return labelMatch ? labelMatch[1] : undefined;
+}
+
 function buildClientPlaybackUrls(
   candidates: ResolvedStreamCandidate[],
   cookieHeader?: string
@@ -1604,8 +1935,6 @@ function buildClientPlaybackUrls(
   const orderedUrls: string[] = [];
   const seen = new Set<string>();
   const sk = registerProxyStreamAuth(cookieHeader);
-  const makeProxyUrl = (rawUrl: string) =>
-    `/api/stream-proxy?url=${encodeURIComponent(rawUrl)}${sk ? `&sk=${encodeURIComponent(sk)}` : ''}`;
 
   const pushUrl = (u: string) => {
     if (!u || seen.has(u)) return;
@@ -1617,12 +1946,12 @@ function buildClientPlaybackUrls(
     if (c.stream_type === 'youtube') {
       pushUrl(c.url);
     } else if (c.stream_type === 'hls') {
-      // Proxy HLS manifests/segments through same-origin endpoint so CORS, Cookie & Referer headers always succeed
-      pushUrl(makeProxyUrl(c.url));
-      pushUrl(c.url);
+      // Seal upstream CDN URL inside encrypted token so raw stream links are never exposed or proxied
+      const res = extractResHintForClient(c.url, c.quality);
+      pushUrl(sealStreamProxyUrl(c.url, { sk: sk || undefined, res, ext: '.m3u8' }));
     } else if (c.stream_type === 'mp4') {
-      pushUrl(makeProxyUrl(c.url));
-      pushUrl(c.url);
+      const res = extractResHintForClient(c.url, c.quality);
+      pushUrl(sealStreamProxyUrl(c.url, { sk: sk || undefined, res, ext: '.mp4' }));
     } else {
       pushUrl(c.url);
     }
@@ -4873,7 +5202,8 @@ async function resolveVideoStream(
     const topicId = parts[4] || '';
     const ytFlag = Number(parts[5] || '0');
 
-    const inflightVideoKey = `${cleanAsset}:${forceRefresh ? 'refresh' : 'std'}:${token ? 'auth' : 'pub'}`;
+    const clientBinding = clientGuardContext.getStore();
+    const inflightVideoKey = `${cleanAsset}:${forceRefresh ? 'refresh' : 'std'}:${token ? 'auth' : 'pub'}:${clientBinding?.uaHash || ''}:${clientBinding?.host || ''}`;
     const existingVideoPromise = inflightVideoResolutions.get(inflightVideoKey);
     if (existingVideoPromise) {
       return existingVideoPromise;
@@ -5873,6 +6203,11 @@ app.get('/api/courses', async (req, res) => {
 
 // 7. Get specific Parmar Academy course details & curriculum (serves synced data universally to all users)
 app.get('/api/course/:id', async (req, res) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
+  if (!guard.ok) {
+    return res.status(guard.status).json({ error: guard.reason || 'Proxy access blocked' });
+  }
   try {
     const { token, userId } = await resolveAuthContext(req);
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -5885,6 +6220,11 @@ app.get('/api/course/:id', async (req, res) => {
 
 // 7b. Dynamically fetch any folder's subfolders, lectures, PDFs & video stream URLs using active session
 app.get('/api/course/:id/folder/:folderId', async (req, res) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
+  if (!guard.ok) {
+    return res.status(guard.status).json({ error: guard.reason || 'Proxy access blocked' });
+  }
   try {
     const { token, userId } = await resolveAuthContext(req);
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -5897,6 +6237,15 @@ app.get('/api/course/:id/folder/:folderId', async (req, res) => {
 
 // 8. Resolve playable stream URL for a lecture asset
 app.get('/api/video', async (req, res) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Cache-Control', 'private, no-store, no-cache');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+
+  const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
+  if (!guard.ok) {
+    return res.status(guard.status).json({ status: 'error', error: guard.reason || 'Proxy blocked' });
+  }
+
   const assetId = String(req.query.asset || '').trim();
   const title = String(req.query.title || '').trim();
   const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -6095,14 +6444,55 @@ app.get('/api/daily-updates', async (_req, res) => {
   }
 });
 
-// 9. Same-origin HLS / MP4 / PDF proxy (fixes CORS, Edge-Cache-Cookie, Referer & encrypted PDFs)
+// 9. Same-origin HLS / MP4 / PDF proxy (sealed tokens + strict anti-proxy enforcement)
 async function handleStreamProxy(req: express.Request, res: express.Response) {
-  const target = validateSafeProxyUrl(req.query.url);
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+
+  const guard = verifyAntiProxyRequest(req);
+  if (!guard.ok) {
+    return res.status(guard.status).json({ error: guard.reason || 'Proxy access blocked' });
+  }
+
+  const sealedToken = typeof req.query.pt === 'string' ? req.query.pt.trim() : '';
+  const reqUaHash = getClientUaHash(req);
+  const allowedHosts = getAllowedAppHosts(req);
+  const reqHost = getRequestExpectedHost(req);
+
+  let target: URL | null = null;
+  let sk = '';
+
+  if (sealedToken) {
+    const unsealed = unsealStreamProxyToken(sealedToken);
+    if (!unsealed) {
+      return res.status(403).json({ error: 'Stream token expired or invalid' });
+    }
+    if (unsealed.uaHash && reqUaHash !== unsealed.uaHash) {
+      return res.status(403).json({ error: 'Cross-device or proxy replay blocked' });
+    }
+    if (unsealed.host && allowedHosts.size > 0 && !allowedHosts.has(unsealed.host)) {
+      return res.status(403).json({ error: 'Host mismatch proxy blocked' });
+    }
+    target = validateSafeProxyUrl(unsealed.url);
+    sk = unsealed.sk || '';
+  } else {
+    target = validateSafeProxyUrl(req.query.url);
+    sk = typeof req.query.sk === 'string' ? req.query.sk.trim() : '';
+    if (target) {
+      const pdfMetaCheck = getEncryptedPdfMeta(target);
+      const isAllowedPdf = target.pathname.toLowerCase().endsWith('.pdf') || Boolean(pdfMetaCheck);
+      if (!isAllowedPdf) {
+        return res.status(403).json({ error: 'Unsealed stream proxy access is blocked' });
+      }
+    }
+  }
+
   if (!target) {
     return res.status(400).json({ error: 'Invalid stream URL' });
   }
 
-  const sk = typeof req.query.sk === 'string' ? req.query.sk.trim() : '';
   const authCtx = sk ? streamProxyAuthMap.get(sk) : undefined;
   const cookieHeader = authCtx && authCtx.expiresAt > Date.now() ? authCtx.cookieHeader : undefined;
   const isHead = req.method === 'HEAD';
@@ -6169,7 +6559,7 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
     }
 
     const isDirectPlaylistReq = target.pathname.toLowerCase().endsWith('.m3u8') && !isHead && !req.headers.range;
-    const m3u8Key = isDirectPlaylistReq ? `${target.href}::${sk}` : '';
+    const m3u8Key = isDirectPlaylistReq ? `${target.href}::${sk}::${reqUaHash}::${reqHost}` : '';
     if (m3u8Key) {
       const cachedPlaylist = m3u8RewriteCache.get(m3u8Key);
       if (cachedPlaylist && Date.now() < cachedPlaylist.expiresAt) {
@@ -6196,8 +6586,6 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
     const isPlaylistResp =
       lowerCt.includes('mpegurl') || target.pathname.toLowerCase().endsWith('.m3u8');
 
-    res.setHeader('Cache-Control', 'no-store');
-
     if (isHead) {
       res.status(upstream.status);
       res.setHeader('Content-Type', isPlaylistResp ? 'application/vnd.apple.mpegurl; charset=utf-8' : contentType);
@@ -6221,12 +6609,12 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
       const text = await upstream.text();
       if (isPlaylistResp || text.trimStart().startsWith('#EXTM3U')) {
         const baseHref = upstream.url || target.href;
-        const skSuffix = sk ? `&sk=${encodeURIComponent(sk)}` : '';
         const rewriteUri = (rawUri: string) => {
           try {
             const abs = new URL(rawUri, baseHref).href;
             if (!validateSafeProxyUrl(abs)) return rawUri;
-            return `/api/stream-proxy?url=${encodeURIComponent(abs)}${skSuffix}`;
+            const childExt = abs.toLowerCase().includes('.m3u8') ? '.m3u8' : undefined;
+            return sealStreamProxyUrl(abs, { sk: sk || undefined, ext: childExt });
           } catch {
             return rawUri;
           }

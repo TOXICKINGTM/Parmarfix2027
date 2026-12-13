@@ -371,6 +371,27 @@ export async function getCloudAccountByUserId(
   return cloudGetDoc<PersistedAccountRecord>('parmar_accounts', upstreamUserId.trim());
 }
 
+export async function getCloudAccountByIdentifier(
+  identifier: string
+): Promise<PersistedAccountRecord | null> {
+  const cleanId = String(identifier || '').trim().toLowerCase();
+  if (!cleanId) return null;
+  const allAccounts = await cloudGetCollectionMap<PersistedAccountRecord>('parmar_accounts');
+  let bestMatch: PersistedAccountRecord | null = null;
+  for (const acc of Object.values(allAccounts)) {
+    if (!acc || !acc.upstreamToken) continue;
+    const accId = String(acc.identifier || '').trim().toLowerCase();
+    const accEmail = String(acc.user?.email || '').trim().toLowerCase();
+    const accPhone = String(acc.user?.phone || '').trim().toLowerCase();
+    if (accId === cleanId || accEmail === cleanId || accPhone === cleanId) {
+      if (!bestMatch || (acc.updatedAt || 0) > (bestMatch.updatedAt || 0)) {
+        bestMatch = acc;
+      }
+    }
+  }
+  return bestMatch;
+}
+
 export async function getCloudPinAccount(
   usernameInput: string
 ): Promise<PersistedPinAccountRecord | null> {

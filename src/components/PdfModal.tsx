@@ -296,10 +296,18 @@ export const PdfModal: React.FC<PdfModalProps> = ({
     visibilityRatiosRef.current.clear();
 
     const initPdf = async () => {
+      const docHeaders: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(typeof window !== 'undefined' && window.location?.host
+          ? { 'X-Client-Host': window.location.host }
+          : {})
+      };
+
       try {
         activeTask = pdfjsLib.getDocument({
           url: proxiedPdfUrl,
-          rangeChunkSize: 262144
+          rangeChunkSize: 262144,
+          httpHeaders: docHeaders
         });
 
         activeTask.onProgress = ({ loaded, total }: { loaded: number; total: number }) => {
@@ -344,7 +352,7 @@ export const PdfModal: React.FC<PdfModalProps> = ({
         // Fallback: direct full fetch into ArrayBuffer (handles servers with tricky range responses or images)
         try {
           setLoadingProgressText('Loading document...');
-          const resp = await fetch(proxiedPdfUrl);
+          const resp = await fetch(proxiedPdfUrl, { headers: docHeaders });
           if (!resp.ok) {
             throw new Error(`Document returned HTTP ${resp.status}`);
           }
@@ -437,7 +445,14 @@ export const PdfModal: React.FC<PdfModalProps> = ({
     const filename = `${(title || 'notes').replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`;
     setDownloading(true);
     try {
-      const resp = await fetch(proxiedPdfUrl);
+      const resp = await fetch(proxiedPdfUrl, {
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(typeof window !== 'undefined' && window.location?.host
+            ? { 'X-Client-Host': window.location.host }
+            : {})
+        }
+      });
       if (!resp.ok) throw new Error('Download failed');
       const blob = await resp.blob();
       const blobUrl = URL.createObjectURL(blob);

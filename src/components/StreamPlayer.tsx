@@ -360,7 +360,13 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
 
     fetch(currentUrl, {
       method: 'GET',
-      headers: { Range: 'bytes=0-1' },
+      headers: {
+        Range: 'bytes=0-1',
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(typeof window !== 'undefined' && window.location?.host
+          ? { 'X-Client-Host': window.location.host }
+          : {})
+      },
       signal: controller.signal
     })
       .then((res) => {
@@ -435,7 +441,17 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
         levelLoadingTimeOut: 6000,
         levelLoadingMaxRetry: 1,
         fragLoadingTimeOut: 10000,
-        fragLoadingMaxRetry: 2
+        fragLoadingMaxRetry: 2,
+        xhrSetup: (xhr) => {
+          try {
+            xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+            if (typeof window !== 'undefined' && window.location?.host) {
+              xhr.setRequestHeader('X-Client-Host', window.location.host);
+            }
+          } catch {
+            // ignore header restriction
+          }
+        }
       });
       hlsRef.current = hls;
       hls.loadSource(currentUrl);
