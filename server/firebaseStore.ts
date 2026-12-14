@@ -392,6 +392,46 @@ export async function getCloudAccountByIdentifier(
   return bestMatch;
 }
 
+let cachedCloudAccounts: { data: PersistedAccountRecord[]; expiresAt: number } | null = null;
+
+export async function loadAllCloudAccounts(force = false): Promise<PersistedAccountRecord[]> {
+  if (!force && cachedCloudAccounts && Date.now() < cachedCloudAccounts.expiresAt) {
+    return cachedCloudAccounts.data;
+  }
+
+  const byUserId = new Map<string, PersistedAccountRecord>();
+  const ingest = (map: Record<string, PersistedAccountRecord> | null | undefined) => {
+    if (!map || typeof map !== 'object') return;
+    for (const [k, acc] of Object.entries(map)) {
+      if (!acc || typeof acc !== 'object' || !acc.upstreamToken) continue;
+      const uid = String(acc.upstreamUserId || k || '').trim();
+      if (!uid) continue;
+      const existing = byUserId.get(uid);
+      if (!existing || (acc.updatedAt || 0) >= (existing.updatedAt || 0)) {
+        byUserId.set(uid, {
+          ...acc,
+          upstreamUserId: uid,
+          enrolledBatchIds: Array.from(
+            new Set([...(existing?.enrolledBatchIds || []), ...(acc.enrolledBatchIds || [])])
+          )
+        });
+      }
+    }
+  };
+
+  const [primaryMap, rtdbMap] = await Promise.all([
+    cloudGetCollectionMap<PersistedAccountRecord>('parmar_accounts').catch(() => ({})),
+    RTDB_BASE_URL ? rtdbGet<Record<string, PersistedAccountRecord>>('parmar_accounts').catch(() => null) : Promise.resolve(null)
+  ]);
+
+  ingest(rtdbMap);
+  ingest(primaryMap);
+
+  const list = Array.from(byUserId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  cachedCloudAccounts = { data: list, expiresAt: Date.now() + 2 * 60 * 1000 };
+  return list;
+}
+
 export async function getCloudPinAccount(
   usernameInput: string
 ): Promise<PersistedPinAccountRecord | null> {

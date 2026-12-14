@@ -379,8 +379,8 @@ export default function App() {
         method: 'POST',
         credentials: 'include',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
+          ...buildAuthHeaders(null),
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ mobile: cleanPhone })
       });
@@ -422,10 +422,10 @@ export default function App() {
         method: 'POST',
         credentials: 'include',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
+          ...buildAuthHeaders(null),
+          'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ accountId: cleanAccount })
+        body: JSON.stringify({ accountId: cleanAccount, deviceId: getBrowserDeviceId() })
       });
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
@@ -486,8 +486,8 @@ export default function App() {
         method: 'POST',
         credentials: 'include',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
+          ...buildAuthHeaders(null),
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({ mobile: cleanPhone, code: cleanOtp, deviceId: getBrowserDeviceId() })
       });
@@ -562,8 +562,8 @@ export default function App() {
         method: 'POST',
         credentials: 'include',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
+          ...buildAuthHeaders(null),
+          'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           identifier: cleanIdentifier,
@@ -643,10 +643,14 @@ export default function App() {
         method: 'POST',
         credentials: 'include',
         headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest'
+          ...buildAuthHeaders(null),
+          'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ username: cleanUsername, pin: cleanPin })
+        body: JSON.stringify({
+          username: cleanUsername,
+          pin: cleanPin,
+          deviceId: getBrowserDeviceId()
+        })
       });
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
@@ -823,10 +827,14 @@ export default function App() {
           if (user.username) setSetupPinUsername(user.username);
           setPhone(user.phone);
           setAuthStep('success');
+          setShowLoginModal(false);
           if (user.accountType === 'parmar') {
             syncEnrolledBatchesAfterLogin(String(payload.token), user.userId, false).catch(() => {});
           }
-        } else if (res.status === 401 && payload?.valid === false) {
+        } else if (
+          (res.status === 401 && payload?.valid === false) ||
+          (res.ok && payload?.authenticated === false)
+        ) {
           clearAuthSessionState();
         }
       })
@@ -895,10 +903,16 @@ export default function App() {
   const [communityModalMode, setCommunityModalMode] = useState<CommunityModalMode>('community');
   const [showSearchModal, setShowSearchModal] = useState<boolean>(false);
 
-  // Closing community popup goes straight to dashboard (login remains available anytime via header/course card)
+  // Closing community popup requires one-time login on this device if not yet authenticated
   const handleCloseCommunityPopup = useCallback(() => {
     setShowTelegramModal(false);
-  }, []);
+    if (!isAuthenticated || !authToken || !currentUser) {
+      setAuthError('');
+      if (!authChecking) {
+        setShowLoginModal(true);
+      }
+    }
+  }, [isAuthenticated, authToken, currentUser, authChecking]);
 
   const openTelegramPopup = () => {
     setCommunityModalMode('telegram');
@@ -1055,9 +1069,9 @@ export default function App() {
     [authToken, currentUser?.userId]
   );
 
-  // Auto-prefetch Continue Studying & top enrolled batches in the background for instant opening
+  // Auto-prefetch Continue Studying & top enrolled batches in the background after login
   useEffect(() => {
-    if (courses.length === 0) return;
+    if (courses.length === 0 || !isAuthenticated || !authToken || !currentUser) return;
     const targets: string[] = [];
     if (lastCourse?.id) targets.push(lastCourse.id);
     for (const c of courses) {
@@ -1819,9 +1833,8 @@ export default function App() {
     { id: 'combo', label: 'Combo' }
   ];
 
-  const isAuthGateBlocked = false;
-  const shouldRenderAuthModal = showLoginModal;
-  void authChecking;
+  const isAuthGateBlocked = !isAuthenticated || !authToken || !currentUser;
+  const shouldRenderAuthModal = showLoginModal || (isAuthGateBlocked && !showTelegramModal && !authChecking);
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 flex flex-col selection:bg-amber-400 selection:text-black">

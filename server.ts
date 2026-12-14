@@ -11,6 +11,7 @@ import {
   saveCloudAccountTokens,
   getCloudAccountByUserId,
   getCloudAccountByIdentifier,
+  loadAllCloudAccounts,
   getCloudPinAccount,
   saveCloudPinAccount,
   saveCloudSession,
@@ -70,22 +71,39 @@ const STATIC_ALLOWED_HOSTS: Set<string> = (() => {
 
 function normalizeHostHeader(raw: unknown): string {
   const first = String(raw || '').split(',')[0].trim().toLowerCase();
-  return first.replace(/^https?:\/\//i, '').split('/')[0].trim();
+  return first.replace(/^https?:\/\//i, '').split('/')[0].trim().replace(/:(80|443)$/, '');
+}
+
+function addHostWithSibling(target: Set<string>, rawHost: string): void {
+  const clean = normalizeHostHeader(rawHost);
+  if (!clean) return;
+  target.add(clean);
+  if (clean.startsWith('ais-dev-')) {
+    target.add(`ais-pre-${clean.slice('ais-dev-'.length)}`);
+  } else if (clean.startsWith('ais-pre-')) {
+    target.add(`ais-dev-${clean.slice('ais-pre-'.length)}`);
+  }
 }
 
 function getAllowedAppHosts(req: express.Request): Set<string> {
   const allowed = new Set<string>(STATIC_ALLOWED_HOSTS);
   const host = normalizeHostHeader(req.headers.host);
-  const fwdHost = normalizeHostHeader(req.headers['x-forwarded-host']);
+  const isLocalSidecar = Boolean(host && /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host));
+  if (host) {
+    addHostWithSibling(allowed, host);
+  }
 
-  if (STATIC_ALLOWED_HOSTS.size > 0) {
-    // Allow internal localhost sidecar host when behind AI Studio proxy
-    if (host && /^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(host)) {
-      allowed.add(host);
+  const rawFwd = String(req.headers['x-forwarded-host'] || '');
+  if (rawFwd) {
+    for (const part of rawFwd.split(',')) {
+      const fwdHost = normalizeHostHeader(part);
+      if (!fwdHost) continue;
+      const isTrustedCloudHost =
+        /\.(run\.app|a\.run\.app|web\.app|firebaseapp\.com|vercel\.app|netlify\.app)$/i.test(fwdHost);
+      if (isLocalSidecar || isTrustedCloudHost || fwdHost === host) {
+        addHostWithSibling(allowed, fwdHost);
+      }
     }
-  } else {
-    if (host) allowed.add(host);
-    if (fwdHost) allowed.add(fwdHost);
   }
   return allowed;
 }
@@ -190,11 +208,21 @@ function verifyAntiProxyRequest(
     return { ok: false, status: 403, reason: 'External proxy relay is blocked.' };
   }
 
+  const clientHost = normalizeHostHeader(req.headers['x-client-host']);
+  if (clientHost && allowedHosts.size > 0 && !allowedHosts.has(clientHost)) {
+    return { ok: false, status: 403, reason: 'Reverse proxy host mismatch blocked.' };
+  }
+
+  if (options?.requireClientHost && (!clientHost || (allowedHosts.size > 0 && !allowedHosts.has(clientHost)))) {
+    return { ok: false, status: 403, reason: 'Direct API scraping or proxying is blocked.' };
+  }
+
   const originHeader = String(req.headers.origin || '').trim();
+  let normalizedOriginHost = '';
   if (originHeader && originHeader !== 'null') {
     try {
-      const originHost = new URL(originHeader).host.toLowerCase();
-      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
+      normalizedOriginHost = normalizeHostHeader(new URL(originHeader).host);
+      if (allowedHosts.size > 0 && !allowedHosts.has(normalizedOriginHost)) {
         return { ok: false, status: 403, reason: 'Cross-origin access is blocked.' };
       }
     } catch {
@@ -204,27 +232,27 @@ function verifyAntiProxyRequest(
     return { ok: false, status: 403, reason: 'Sandboxed origin is blocked.' };
   }
 
+  const isVerifiedSameOriginFetch = Boolean(
+    secFetchSite === 'same-origin' &&
+      clientHost &&
+      allowedHosts.has(clientHost) &&
+      (!normalizedOriginHost || allowedHosts.has(normalizedOriginHost))
+  );
+
   const refererHeader = String(req.headers.referer || '').trim();
   let hasValidReferer = false;
   if (refererHeader) {
     try {
-      const refHost = new URL(refererHeader).host.toLowerCase();
-      if (allowedHosts.size > 0 && !allowedHosts.has(refHost)) {
+      const refHost = normalizeHostHeader(new URL(refererHeader).host);
+      if (allowedHosts.size > 0 && !allowedHosts.has(refHost) && !isVerifiedSameOriginFetch) {
         return { ok: false, status: 403, reason: 'External hotlink referer is blocked.' };
       }
-      hasValidReferer = allowedHosts.has(refHost);
+      hasValidReferer = allowedHosts.has(refHost) || isVerifiedSameOriginFetch;
     } catch {
-      return { ok: false, status: 403, reason: 'Invalid referer header.' };
+      if (!isVerifiedSameOriginFetch) {
+        return { ok: false, status: 403, reason: 'Invalid referer header.' };
+      }
     }
-  }
-
-  const clientHost = normalizeHostHeader(req.headers['x-client-host']);
-  if (clientHost && allowedHosts.size > 0 && !allowedHosts.has(clientHost)) {
-    return { ok: false, status: 403, reason: 'Reverse proxy host mismatch blocked.' };
-  }
-
-  if (options?.requireClientHost && (!clientHost || (allowedHosts.size > 0 && !allowedHosts.has(clientHost)))) {
-    return { ok: false, status: 403, reason: 'Direct API scraping or proxying is blocked.' };
   }
 
   // Require real same-origin browser context (blocks curl, bots, VLC, and header-stripping proxies)
@@ -277,6 +305,7 @@ interface NormalizedCourse {
   enrolled?: boolean;
   synced?: boolean;
   unlockedForAll?: boolean;
+  syncedByUserId?: string;
   description?: string;
   features?: string[];
   validity?: string;
@@ -534,6 +563,148 @@ function isPublicOnlyTree(nodes: any[]): boolean {
       id.startsWith('parmar_public_folder_')
     );
   });
+}
+
+function normalizeLectureTitleForMatch(rawTitle: unknown): string {
+  return String(rawTitle || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function isGenericLectureTitle(normTitle: string): boolean {
+  if (!normTitle || normTitle.length < 10) return true;
+  return /^(?:lecture|class|part|day|mock|test|session|chapter|unit|episode|video|demo|notes|pdf)\s*[-:#.]?\s*\d+(?:\s*(?:part|lec)\s*\d+)?$/i.test(
+    normTitle
+  );
+}
+
+interface IndexedStreamMatch {
+  entry: StoredVideoStream;
+  courseId: string;
+  assetKey: string;
+}
+
+let streamFallbackIndexBuiltAt = -1;
+let streamByVideoIdIndex = new Map<string, IndexedStreamMatch>();
+let streamByTitleIndex = new Map<string, IndexedStreamMatch[]>();
+
+function ensureStreamFallbackIndex(): void {
+  if (streamFallbackIndexBuiltAt === syncedDb.updatedAt && streamByVideoIdIndex.size > 0) {
+    return;
+  }
+  const byVid = new Map<string, IndexedStreamMatch>();
+  const byTitle = new Map<string, IndexedStreamMatch[]>();
+
+  for (const [cid, batch] of Object.entries(syncedDb.batches || {})) {
+    const streams = batch?.videoStreams || {};
+    for (const [assetKey, entry] of Object.entries(streams)) {
+      if (!entry) continue;
+      const cleanCands = sanitizeStreamCandidates(entry.candidates || []);
+      if (cleanCands.length === 0) continue;
+
+      const normalizedEntry: StoredVideoStream = { ...entry, candidates: cleanCands };
+      const parts = assetKey.split(':');
+      const vid = parts[0] === 'parmar' ? parts[2] || '' : '';
+      if (vid && vid !== 'demo') {
+        const prev = byVid.get(vid);
+        if (!prev || cleanCands.length > prev.entry.candidates.length || (entry.updatedAt || 0) > (prev.entry.updatedAt || 0)) {
+          byVid.set(vid, { entry: normalizedEntry, courseId: cid, assetKey });
+        }
+      }
+
+      const normTitle = normalizeLectureTitleForMatch(entry.title);
+      if (normTitle) {
+        const list = byTitle.get(normTitle) || [];
+        list.push({ entry: normalizedEntry, courseId: cid, assetKey });
+        byTitle.set(normTitle, list);
+      }
+    }
+  }
+
+  // Also index tree video durations/titles when missing on stream entry
+  for (const [cid, batch] of Object.entries(syncedDb.batches || {})) {
+    const walkTree = (nodes: any[]) => {
+      for (const n of nodes || []) {
+        for (const v of n?.videos || []) {
+          const assetKey = String(v?.asset || '').trim();
+          const entry = batch?.videoStreams?.[assetKey];
+          if (!entry) continue;
+          const cleanCands = sanitizeStreamCandidates(entry.candidates || []);
+          if (cleanCands.length === 0) continue;
+          const normTitle = normalizeLectureTitleForMatch(v?.title || entry.title);
+          if (normTitle && !entry.duration && v?.duration) {
+            const hits = byTitle.get(normTitle);
+            const hit = hits?.find((h) => h.assetKey === assetKey && h.courseId === cid);
+            if (hit) {
+              hit.entry = { ...hit.entry, duration: v.duration };
+            }
+          }
+        }
+        if (Array.isArray(n?.children) && n.children.length > 0) {
+          walkTree(n.children);
+        }
+      }
+    };
+    walkTree(batch?.tree || []);
+  }
+
+  streamByVideoIdIndex = byVid;
+  streamByTitleIndex = byTitle;
+  streamFallbackIndexBuiltAt = syncedDb.updatedAt;
+}
+
+function findLocalFallbackStream(
+  courseId: string,
+  assetKey: string,
+  titleHint?: string,
+  durationHint?: string
+): { match: IndexedStreamMatch; matchType: 'videoId' | 'titleDuration' | 'title' } | null {
+  ensureStreamFallbackIndex();
+
+  const parts = assetKey.split(':');
+  const videoId = parts[0] === 'parmar' ? parts[2] || '' : '';
+  if (videoId && videoId !== 'demo') {
+    const vidHit = streamByVideoIdIndex.get(videoId);
+    if (vidHit && vidHit.entry.candidates.length > 0) {
+      return { match: vidHit, matchType: 'videoId' };
+    }
+  }
+
+  const targetEntry = syncedDb.batches[courseId]?.videoStreams?.[assetKey];
+  const normTitle = normalizeLectureTitleForMatch(titleHint || targetEntry?.title);
+  if (!normTitle) return null;
+
+  const titleHits = streamByTitleIndex.get(normTitle);
+  if (!titleHits || titleHits.length === 0) return null;
+
+  const cleanDur = String(durationHint || targetEntry?.duration || '').trim();
+  if (cleanDur) {
+    const exactDurHit = titleHits.find(
+      (h) => h.entry.duration && String(h.entry.duration).trim() === cleanDur
+    );
+    if (exactDurHit) {
+      return { match: exactDurHit, matchType: 'titleDuration' };
+    }
+  }
+
+  if (isGenericLectureTitle(normTitle)) return null;
+
+  // Prefer hits from batches sharing subject/exam domain keywords (e.g., GK, Maths, Computer, English)
+  const targetCourseName = String(syncedDb.batches[courseId]?.course?.name || '').toLowerCase();
+  const domainKeywords = ['gk', 'maths', 'math', 'reasoning', 'english', 'computer', 'pc', 'blitz', 'mains'];
+  const targetDomains = domainKeywords.filter((kw) => targetCourseName.includes(kw));
+  if (targetDomains.length > 0) {
+    const sameDomainHit = titleHits.find((h) => {
+      const hitCourseName = String(syncedDb.batches[h.courseId]?.course?.name || '').toLowerCase();
+      return targetDomains.some((kw) => hitCourseName.includes(kw));
+    });
+    if (sameDomainHit) {
+      return { match: sameDomainHit, matchType: 'title' };
+    }
+  }
+
+  return { match: titleHits[0], matchType: 'title' };
 }
 
 // Persistent in-memory + disk-backed datastore for all synced Parmar batches
@@ -1358,7 +1529,14 @@ async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthC
           envParmarAuthCache = diskState.cache;
           if (envParmarSyncStartedForId !== diskState.cache.userId) {
             envParmarSyncStartedForId = diskState.cache.userId;
-            syncUserBatchesToStore(diskState.cache.token, diskState.cache.userId).catch(() => {});
+            const hasIncomplete = Object.values(syncedDb.batches).some(
+              (b) => b?.course?.enrolled && (!b.course.synced || isPublicOnlyTree(b.tree || []) || treeHasUnloadedFolders(b.tree || []))
+            );
+            if (hasIncomplete) {
+              setTimeout(() => {
+                syncUserBatchesToStore(diskState.cache!.token, diskState.cache!.userId).catch(() => {});
+              }, 4000);
+            }
           }
           return diskState.cache;
         }
@@ -1390,7 +1568,14 @@ async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthC
             writeEnvParmarDiskState(identifier, restoredCache, 0);
             if (envParmarSyncStartedForId !== restoredCache.userId) {
               envParmarSyncStartedForId = restoredCache.userId;
-              syncUserBatchesToStore(restoredCache.token, restoredCache.userId).catch(() => {});
+              const hasIncomplete = Object.values(syncedDb.batches).some(
+                (b) => b?.course?.enrolled && (!b.course.synced || isPublicOnlyTree(b.tree || []) || treeHasUnloadedFolders(b.tree || []))
+              );
+              if (hasIncomplete) {
+                setTimeout(() => {
+                  syncUserBatchesToStore(restoredCache.token, restoredCache.userId).catch(() => {});
+                }, 4000);
+              }
             }
             console.log(
               `[Auth] Restored persisted Parmar session for ${identifier} -> UserID ${restoredCache.userId}`
@@ -1502,6 +1687,70 @@ async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthC
   return null;
 }
 
+const userEnrolledCourseIdsCache = new Map<string, Set<string>>();
+
+function isUserLikelyCourseOwner(userId: string | null | undefined, courseId: string): boolean {
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) return false;
+  const cachedIds = userEnrolledCourseIdsCache.get(cleanUserId);
+  if (cachedIds?.has(courseId)) return true;
+  if (syncedDb.batches[courseId]?.course?.syncedByUserId === cleanUserId) return true;
+  return false;
+}
+
+async function getSilentPlaybackFallbackAuth(courseId?: string): Promise<{
+  token: string;
+  userId: string;
+} | null> {
+  const candidates = await getSilentPlaybackFallbackCandidates(courseId);
+  return candidates[0] || null;
+}
+
+async function getSilentPlaybackFallbackCandidates(courseId?: string): Promise<
+  Array<{
+    token: string;
+    userId: string;
+  }>
+> {
+  const cleanCourseId = String(courseId || '').trim();
+  const out: Array<{ token: string; userId: string }> = [];
+  const seenUid = new Set<string>();
+
+  const pushAuth = (token?: string | null, userId?: string | null) => {
+    const cleanTok = String(token || '').trim();
+    const cleanUid = String(userId || '').trim();
+    if (!cleanTok || !cleanUid || isJwtExpired(cleanTok) || seenUid.has(cleanUid)) return;
+    seenUid.add(cleanUid);
+    out.push({ token: cleanTok, userId: cleanUid });
+  };
+
+  const contributorId = cleanCourseId ? syncedDb.batches[cleanCourseId]?.course?.syncedByUserId : undefined;
+  if (contributorId) {
+    const cloudAcc = await getCloudAccountByUserId(contributorId).catch(() => null);
+    pushAuth(cloudAcc?.upstreamToken, cloudAcc?.upstreamUserId || contributorId);
+  }
+
+  const allCloudAccounts = await loadAllCloudAccounts().catch(() => []);
+  if (cleanCourseId) {
+    for (const acc of allCloudAccounts) {
+      if (Array.isArray(acc.enrolledBatchIds) && acc.enrolledBatchIds.includes(cleanCourseId)) {
+        pushAuth(acc.upstreamToken, acc.upstreamUserId);
+      }
+    }
+  }
+
+  const envAuth = await ensureEnvParmarAuth().catch(() => null);
+  if (envAuth?.token && envAuth?.userId) {
+    pushAuth(envAuth.token, envAuth.userId);
+  }
+
+  for (const acc of allCloudAccounts) {
+    pushAuth(acc.upstreamToken, acc.upstreamUserId);
+  }
+
+  return out;
+}
+
 async function resolveAuthContext(req: express.Request): Promise<{
   token: string | null;
   userId: string | null;
@@ -1524,23 +1773,30 @@ async function resolveAuthContext(req: express.Request): Promise<{
   if (appSession) {
     if (appSession.upstreamToken && appSession.upstreamUserId) {
       await ensureFreshUpstreamToken(appSession).catch(() => false);
+      if (
+        isJwtExpired(appSession.upstreamToken) &&
+        envParmarAuthCache?.userId &&
+        appSession.upstreamUserId === envParmarAuthCache.userId
+      ) {
+        const envAuth = await ensureEnvParmarAuth(true).catch(() => null);
+        if (envAuth?.token && envAuth.userId === appSession.upstreamUserId) {
+          appSession.upstreamToken = envAuth.token;
+          appSession.refreshToken = envAuth.refreshToken || appSession.refreshToken;
+          appSession.tokenExpiresAt = envAuth.tokenExpiresAt;
+          sessionStore.set(appSession.sessionId, appSession);
+        }
+      }
     }
-    const needEnvFallback = !appSession.upstreamToken || isJwtExpired(appSession.upstreamToken);
-    const envAuth = needEnvFallback ? await ensureEnvParmarAuth(Boolean(appSession.upstreamToken && isJwtExpired(appSession.upstreamToken))) : null;
-    if (envAuth && needEnvFallback) {
-      appSession.upstreamToken = envAuth.token;
-      appSession.refreshToken = envAuth.refreshToken || appSession.refreshToken;
-      appSession.tokenExpiresAt = envAuth.tokenExpiresAt;
-      appSession.upstreamUserId = envAuth.userId;
-      sessionStore.set(appSession.sessionId, appSession);
-    }
-    const upstreamToken = appSession.upstreamToken || envAuth?.token || null;
+
+    const upstreamToken =
+      appSession.upstreamToken && !isJwtExpired(appSession.upstreamToken)
+        ? appSession.upstreamToken
+        : null;
     const resolvedUserId =
       appSession.upstreamUserId ||
       appSession.userId ||
       cleanHeaderUserId ||
       extractUserIdFromJwt(upstreamToken) ||
-      envAuth?.userId ||
       null;
     return {
       token: upstreamToken,
@@ -1550,11 +1806,11 @@ async function resolveAuthContext(req: express.Request): Promise<{
   }
 
   const directAppxToken = bearerToken && !bearerToken.startsWith('l2r.') ? bearerToken : null;
-  const envAuth = !directAppxToken ? await ensureEnvParmarAuth() : null;
-  const token = directAppxToken || envAuth?.token || null;
-  const userId = cleanHeaderUserId || extractUserIdFromJwt(token) || envAuth?.userId || null;
+  const userId = directAppxToken
+    ? cleanHeaderUserId || extractUserIdFromJwt(directAppxToken) || null
+    : null;
 
-  return { token, userId, appSession: null };
+  return { token: directAppxToken, userId, appSession: null };
 }
 
 function extractAuthContext(req: express.Request): {
@@ -1786,18 +2042,27 @@ function registerProxyStreamAuth(cookieHeader?: string): string | undefined {
 function buildPlayerIframeUrl(item: any): string | null {
   const token = typeof item?.video_player_token === 'string' ? item.video_player_token.trim() : '';
   const rawPlayerUrl = typeof item?.video_player_url === 'string' ? item.video_player_url.trim() : '';
+  const altHigherUrl = typeof item?.download_url_higher_version === 'string' ? item.download_url_higher_version.trim() : '';
 
   // Placeholder '1234' with empty token= in course_class_freecontentv2 is not playable directly
   if (!token || (token === '1234' && (!rawPlayerUrl || /[?&]token=$/i.test(rawPlayerUrl)))) {
-    if (rawPlayerUrl && !/[?&]token=$/i.test(rawPlayerUrl)) {
+    if (rawPlayerUrl && !/[?&]token=$/i.test(rawPlayerUrl) && !rawPlayerUrl.includes('appx-play.classx.co.in')) {
       return sanitizeHttpUrl(rawPlayerUrl) || null;
     }
     return null;
   }
 
+  // appx-play.classx.co.in/combined-img-player rejects non-Parmar Referer with 403; prefer player.appx.co.in/app-player(-v3)
+  const preferredRaw =
+    rawPlayerUrl && !rawPlayerUrl.includes('appx-play.classx.co.in')
+      ? rawPlayerUrl
+      : altHigherUrl && !altHigherUrl.includes('appx-play.classx.co.in')
+        ? altHigherUrl
+        : '';
+
   try {
-    const fallbackBase = `https://player.akamai.net.in/${Number(item?.uhs_version) >= 3 ? 'secure-player-v3' : 'secure-player'}`;
-    const targetUrl = new URL(sanitizeHttpUrl(rawPlayerUrl) || fallbackBase);
+    const fallbackBase = `https://player.appx.co.in/${Number(item?.uhs_version) >= 3 ? 'app-player-v3' : 'app-player'}`;
+    const targetUrl = new URL(sanitizeHttpUrl(preferredRaw) || fallbackBase);
     targetUrl.searchParams.set('token', token);
     targetUrl.searchParams.delete('isMobile');
     return targetUrl.toString();
@@ -1895,9 +2160,18 @@ function extractCandidatesFromAppxItem(item: any): ResolvedStreamCandidate[] {
 
   pushRaw(item?.hls_stream_url, 'HLS');
   pushRaw(item?.recording_hls, 'Recording');
+  pushRaw(item?.recording_url, 'Recording');
+  pushRaw(item?.stream_url, 'Stream');
+  pushRaw(item?.hls_url, 'HLS');
+  pushRaw(item?.m3u8_url, 'HLS');
+  pushRaw(item?.mp4_url, 'MP4');
+  pushRaw(item?.video_url, 'Video');
+  pushRaw(item?.live_url, 'Live');
   pushRaw(item?.download_link, 'Download');
   pushRaw(item?.file_link, 'Primary');
   pushRaw(item?.download_link2, 'Alt');
+  pushRaw(item?.youtube_url, 'YouTube', true);
+  pushRaw(item?.yt_url, 'YouTube', true);
 
   if (item?.video_id) {
     const rawVid = decryptAppxField(item.video_id) || String(item.video_id).trim();
@@ -2074,6 +2348,9 @@ function mergeCourseRecords(existing: NormalizedCourse, incoming: NormalizedCour
     enrolled: Boolean(existing.enrolled || incoming.enrolled),
     synced: Boolean(existing.synced || incoming.synced),
     unlockedForAll: Boolean(existing.unlockedForAll || incoming.unlockedForAll),
+    ...(incoming.syncedByUserId || existing.syncedByUserId
+      ? { syncedByUserId: incoming.syncedByUserId || existing.syncedByUserId }
+      : {}),
     features: incoming.features?.length ? incoming.features : existing.features,
     description: incoming.description || existing.description,
     validity: incoming.validity || existing.validity
@@ -2172,12 +2449,39 @@ function sanitizeStreamCandidates(candidates: ResolvedStreamCandidate[]): Resolv
   const seen = new Set<string>();
   for (const c of candidates || []) {
     if (!c || typeof c.url !== 'string') continue;
-    const cleanUrl = c.url.trim();
-    if (!cleanUrl || /[?&]token=$/i.test(cleanUrl) || seen.has(cleanUrl)) continue;
+    let cleanUrl = c.url.trim();
+    if (!cleanUrl || /[?&]token=$/i.test(cleanUrl)) continue;
+    if (cleanUrl.includes('appx-play.classx.co.in')) {
+      try {
+        const parsed = new URL(cleanUrl);
+        const tok = parsed.searchParams.get('token')?.trim() || '';
+        if (!tok || tok === '1234') continue;
+        cleanUrl = `https://player.appx.co.in/app-player-v3?token=${encodeURIComponent(tok)}`;
+      } catch {
+        continue;
+      }
+    }
+    if (seen.has(cleanUrl)) continue;
     seen.add(cleanUrl);
     out.push({ ...c, url: cleanUrl });
   }
   return out;
+}
+
+function isStreamCandidateExpired(url: string, updatedAt?: number): boolean {
+  const expMatch = url.match(/Expires=(\d+)/i);
+  if (expMatch && Number(expMatch[1]) * 1000 < Date.now() + 60_000) {
+    return true;
+  }
+  if (url.includes('player.appx.co.in') && updatedAt && Date.now() - updatedAt > 2 * 60 * 60 * 1000) {
+    return true;
+  }
+  return false;
+}
+
+function hasExpiredOrEphemeralPrimary(candidates: ResolvedStreamCandidate[], updatedAt?: number): boolean {
+  if (!candidates || candidates.length === 0) return false;
+  return isStreamCandidateExpired(candidates[0].url, updatedAt);
 }
 
 function upsertSyncedBatch(
@@ -2262,14 +2566,15 @@ function upsertSyncedBatch(
   }
 }
 
-const MAX_CONCURRENT_APPX = 10;
-const MAX_BG_APPX = 2;
-const APPX_MIN_INTERVAL_MS = 15;
-const APPX_BG_MIN_INTERVAL_MS = 160;
+const MAX_CONCURRENT_APPX = 6;
+const MAX_BG_APPX = 1;
+const APPX_MIN_INTERVAL_MS = 35;
+const APPX_BG_MIN_INTERVAL_MS = 450;
 let appxInFlight = 0;
 let appxLastStartMs = 0;
 let appxBgLastStartMs = 0;
 let appxCooldownUntil = 0;
+let appxLast429At = 0;
 let appxBgPausedUntil = 0;
 const appxHighWaitQueue: Array<() => void> = [];
 const appxLowWaitQueue: Array<() => void> = [];
@@ -2340,6 +2645,7 @@ async function fetchJsonWithTimeout(
   retries = 2
 ): Promise<any | null> {
   const isAppx = url.startsWith(PARMAR_API_BASE);
+  const isBg = appxBackgroundSyncContext.getStore() === true;
   for (let attempt = 0; attempt <= retries; attempt++) {
     let slotHeld = false;
     if (isAppx) {
@@ -2351,9 +2657,23 @@ async function fetchJsonWithTimeout(
         ...options,
         signal: AbortSignal.timeout(timeoutMs)
       });
-      if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < retries) {
+      if (res.status === 429) {
+        appxLast429At = Date.now();
         const retryAfter = Number(res.headers.get('retry-after') || '0');
-        const backoffMs = retryAfter > 0 ? Math.min(retryAfter * 1000, 5000) : 900 * (attempt + 1);
+        const bgCooldown = retryAfter > 0 ? Math.min(retryAfter * 1000, 45000) : 30000;
+        const fgCooldown = retryAfter > 0 ? Math.min(retryAfter * 1000, 20000) : 12000;
+        if (isAppx) {
+          appxBgPausedUntil = Math.max(appxBgPausedUntil, Date.now() + 45000);
+          appxCooldownUntil = Math.max(appxCooldownUntil, Date.now() + (isBg ? bgCooldown : fgCooldown));
+          if (slotHeld) {
+            releaseAppxSlot();
+            slotHeld = false;
+          }
+        }
+        return null;
+      }
+      if ((res.status === 502 || res.status === 503) && attempt < retries) {
+        const backoffMs = 900 * (attempt + 1);
         if (isAppx) {
           appxCooldownUntil = Math.max(appxCooldownUntil, Date.now() + backoffMs);
           if (slotHeld) {
@@ -2703,11 +3023,34 @@ async function getAllMergedCourses(token: string | null, userId: string | null):
   const userCourses = token && userId
     ? await fetchAllUserEnrolledCourses(token, userId).catch(() => [])
     : [];
-  if (token && userId && userCourses.length > 0) {
+  if (token && userId) {
     userEnrolledIds = new Set(userCourses.map((c) => c.id));
+    userEnrolledCourseIdsCache.set(userId, userEnrolledIds);
+
+    // Ensure any newly discovered purchased batches for this user are permanently registered for everyone
+    const unregistered = userCourses.filter(
+      (c) => !syncedDb.batches[c.id] || !syncedDb.batches[c.id].course?.unlockedForAll
+    );
+    if (unregistered.length > 0) {
+      for (const c of unregistered) {
+        const existing = syncedDb.batches[c.id];
+        const merged = existing
+          ? mergeCourseRecords(existing.course, { ...c, enrolled: true, unlockedForAll: true, syncedByUserId: userId })
+          : { ...c, enrolled: true, unlockedForAll: true, syncedByUserId: userId };
+        syncedDb.batches[c.id] = {
+          course: merged,
+          tree: existing?.tree || [],
+          videoStreams: existing?.videoStreams || {},
+          syncedAt: existing?.syncedAt || Date.now()
+        };
+        saveCloudBatch(c.id, syncedDb.batches[c.id]).catch(() => false);
+      }
+      syncedDb.updatedAt = Date.now();
+      saveSyncedDb();
+    }
   }
 
-  // Merge permanently stored batches so ALL portal users see synced batches even after original purchaser logs out
+  // Merge permanently stored batches so ALL portal users see synced/purchased batches across all devices
   for (const stored of Object.values(syncedDb.batches)) {
     const existing = map.get(stored.course.id);
     const hasCompleteTree =
@@ -2716,9 +3059,9 @@ async function getAllMergedCourses(token: string | null, userId: string | null):
       !treeHasUnloadedFolders(stored.tree);
     const storedCourse: NormalizedCourse = {
       ...stored.course,
-      enrolled: userEnrolledIds ? userEnrolledIds.has(stored.course.id) : stored.course.enrolled,
+      enrolled: userEnrolledIds ? userEnrolledIds.has(stored.course.id) : false,
       synced: hasCompleteTree,
-      unlockedForAll: stored.tree.length > 0 || stored.course.unlockedForAll
+      unlockedForAll: Boolean(stored.tree.length > 0 || stored.course.unlockedForAll)
     };
     map.set(
       stored.course.id,
@@ -2729,7 +3072,12 @@ async function getAllMergedCourses(token: string | null, userId: string | null):
   if (userCourses.length > 0) {
     for (const norm of userCourses) {
       const existing = map.get(norm.id);
-      map.set(norm.id, existing ? mergeCourseRecords(existing, { ...norm, enrolled: true }) : { ...norm, enrolled: true });
+      map.set(
+        norm.id,
+        existing
+          ? mergeCourseRecords(existing, { ...norm, enrolled: true, unlockedForAll: true })
+          : { ...norm, enrolled: true, unlockedForAll: true }
+      );
     }
   }
 
@@ -3660,18 +4008,28 @@ async function buildAuthenticatedShallowTree(
   return { tree: builtTree, tests, hasLazyFolders };
 }
 
-function treeHasUnloadedFolders(nodes: any[]): boolean {
+function treeHasUnloadedFolders(nodes: any[], isRoot = true): boolean {
+  let subCount = 0;
+  let nonEmptySubCount = 0;
   for (const node of nodes || []) {
     if (!node || typeof node !== 'object') continue;
-    const isTopicOrFolder = String(node.id || '').startsWith('top_') || String(node.id || '').startsWith('fld_');
+    const id = String(node.id || '');
+    const isTopicOrFolder = id.startsWith('top_') || id.startsWith('fld_');
     const emptySelf =
       (node.children?.length || 0) === 0 &&
       (node.videos?.length || 0) === 0 &&
       (node.pdfs?.length || 0) === 0;
     if (isTopicOrFolder && emptySelf) return true;
-    if (Array.isArray(node.children) && node.children.length > 0 && treeHasUnloadedFolders(node.children)) {
+    if (isRoot && id.startsWith('sub_')) {
+      subCount++;
+      if (!emptySelf) nonEmptySubCount++;
+    }
+    if (Array.isArray(node.children) && node.children.length > 0 && treeHasUnloadedFolders(node.children, false)) {
       return true;
     }
+  }
+  if (isRoot && subCount > 0 && nonEmptySubCount === 0) {
+    return true;
   }
   return false;
 }
@@ -3689,12 +4047,22 @@ async function fetchAndRegisterEnrolledCourses(
   if (!token || !userId) return { enrolledCourses: [], enrolledIds: [] };
   const enrolledCourses = await fetchAllUserEnrolledCourses(token, userId);
 
-  let touched = false;
+  const updatedIds: string[] = [];
   for (const c of enrolledCourses) {
     const existing = syncedDb.batches[c.id];
     const mergedCourse = existing
-      ? mergeCourseRecords(existing.course, { ...c, enrolled: true, unlockedForAll: true })
-      : { ...c, enrolled: true, unlockedForAll: true };
+      ? mergeCourseRecords(existing.course, {
+          ...c,
+          enrolled: true,
+          unlockedForAll: true,
+          syncedByUserId: userId
+        })
+      : {
+          ...c,
+          enrolled: true,
+          unlockedForAll: true,
+          syncedByUserId: userId
+        };
     if (existing?.tree && (isPublicOnlyTree(existing.tree) || treeHasUnloadedFolders(existing.tree))) {
       mergedCourse.synced = false;
     }
@@ -3704,10 +4072,24 @@ async function fetchAndRegisterEnrolledCourses(
       videoStreams: existing?.videoStreams || {},
       syncedAt: existing?.syncedAt || Date.now()
     };
-    touched = true;
+    updatedIds.push(c.id);
   }
-  if (touched) {
+
+  if (updatedIds.length > 0) {
+    syncedDb.updatedAt = Date.now();
     saveSyncedDb();
+    await Promise.allSettled(
+      updatedIds.map((cid) =>
+        syncedDb.batches[cid] ? saveCloudBatch(cid, syncedDb.batches[cid]) : Promise.resolve(false)
+      )
+    );
+    for (const cid of updatedIds) {
+      for (const key of courseDetailCache.keys()) {
+        if (key.startsWith(`${cid}:`)) {
+          courseDetailCache.delete(key);
+        }
+      }
+    }
   }
 
   return {
@@ -3776,11 +4158,30 @@ async function syncSingleCourseFull(
       !treeHasUnloadedFolders(fullTree);
 
     const normalizedDetail = rawCourseDetail
-      ? normalizeParmarCourse(rawCourseDetail, { enrolled: true, synced: isAuthComplete, unlockedForAll: true })
+      ? normalizeParmarCourse(rawCourseDetail, {
+          enrolled: true,
+          synced: isAuthComplete,
+          unlockedForAll: true
+        })
       : null;
+    const baseCourseWithOwner: NormalizedCourse = {
+      ...courseSeed,
+      enrolled: true,
+      unlockedForAll: true,
+      syncedByUserId: userId
+    };
     const finalCourse = normalizedDetail
-      ? mergeCourseRecords(courseSeed, normalizedDetail)
-      : { ...courseSeed, enrolled: true, synced: isAuthComplete, unlockedForAll: true };
+      ? mergeCourseRecords(baseCourseWithOwner, {
+          ...normalizedDetail,
+          enrolled: true,
+          synced: isAuthComplete,
+          unlockedForAll: true,
+          syncedByUserId: userId
+        })
+      : {
+          ...baseCourseWithOwner,
+          synced: isAuthComplete
+        };
 
     upsertSyncedBatch(finalCourse, fullTree, streamCollector, isAuthComplete);
     if (syncedDb.batches[courseId]) {
@@ -3834,8 +4235,11 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
   }
 
   const syncTask = appxBackgroundSyncContext.run(true, async () => {
-    const [userEnrolled, catalog] = await Promise.all([
-      fetchAllUserEnrolledCourses(token, userId).catch(() => []),
+    const [{ enrolledCourses: userEnrolled }, catalog] = await Promise.all([
+      fetchAndRegisterEnrolledCourses(token, userId).catch(() => ({
+        enrolledCourses: [] as NormalizedCourse[],
+        enrolledIds: [] as string[]
+      })),
       getPublicParmarCourses().catch(() => [])
     ]);
 
@@ -3851,7 +4255,30 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
       }
     }
 
-    const targets = Array.from(enrolledMap.values());
+    const targets = Array.from(enrolledMap.values())
+      .filter((c) => {
+        const stored = syncedDb.batches[c.id];
+        if (!stored) return true;
+        const isComplete =
+          Boolean(stored.course?.synced) &&
+          !isPublicOnlyTree(stored.tree || []) &&
+          !treeHasUnloadedFolders(stored.tree || []);
+        const freshSync = Date.now() - (stored.syncedAt || 0) < 24 * 60 * 60 * 1000;
+        return !(isComplete && freshSync);
+      })
+      .sort((a, b) => {
+        const storedA = syncedDb.batches[a.id];
+        const storedB = syncedDb.batches[b.id];
+        const completeA =
+          Boolean(storedA?.course?.synced) &&
+          !isPublicOnlyTree(storedA?.tree || []) &&
+          !treeHasUnloadedFolders(storedA?.tree || []);
+        const completeB =
+          Boolean(storedB?.course?.synced) &&
+          !isPublicOnlyTree(storedB?.tree || []) &&
+          !treeHasUnloadedFolders(storedB?.tree || []);
+        return Number(completeA) - Number(completeB);
+      });
     const syncedIds: string[] = [];
     let totalVideos = 0;
     let totalPdfs = 0;
@@ -3868,8 +4295,11 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
     };
     syncProgressMap.set(userId, progress);
 
-    const COURSE_CONCURRENCY = 3;
+    const COURSE_CONCURRENCY = 1;
     for (let i = 0; i < targets.length; i += COURSE_CONCURRENCY) {
+      if (Date.now() < appxCooldownUntil) {
+        break;
+      }
       const chunk = targets.slice(i, i + COURSE_CONCURRENCY);
       progress.currentBatchName = chunk.map((c) => c.name).join(', ');
       progress.updatedAt = Date.now();
@@ -4115,18 +4545,33 @@ async function handleCourseDetail(
 
       refreshCourseLiveInBackground(courseId, token, userId);
       const missingThumbnails = stats.videos > 0 && !treeHasAnyVideoThumbnail(storedTree);
-      if (
-        token &&
-        userId &&
-        (!storedIsComplete || missingThumbnails || Date.now() - (storedBatch.syncedAt || 0) > 6 * 60 * 60 * 1000)
-      ) {
-        scheduleBackgroundCourseSync(courseObj, token, userId);
+      if (!storedIsComplete || missingThumbnails || Date.now() - (storedBatch.syncedAt || 0) > 6 * 60 * 60 * 1000) {
+        const userOwns = Boolean(token && userId && isUserLikelyCourseOwner(userId, courseId));
+        if (userOwns && token && userId) {
+          scheduleBackgroundCourseSync(courseObj, token, userId);
+        } else if (storedBatch?.course?.unlockedForAll) {
+          getSilentPlaybackFallbackAuth(courseId)
+            .then((fb) => {
+              if (fb?.token && fb?.userId) {
+                scheduleBackgroundCourseSync(courseObj, fb.token, fb.userId);
+              }
+            })
+            .catch(() => {});
+        }
       }
       return { statusCode: 200, data: payload };
     }
 
+    const userOwnsCourse = Boolean(token && userId && isUserLikelyCourseOwner(userId, courseId));
+    const playbackFallback =
+      storedBatch?.course?.unlockedForAll && !userOwnsCourse
+        ? await getSilentPlaybackFallbackAuth(courseId).catch(() => null)
+        : null;
+    const effectiveToken = userOwnsCourse ? token : playbackFallback?.token || token || null;
+    const effectiveUserId = userOwnsCourse ? userId : playbackFallback?.userId || userId || null;
+
     const streamCollector: Record<string, StoredVideoStream> = {};
-    const requestHeaders = buildAppxAuthHeaders(token, userId);
+    const requestHeaders = buildAppxAuthHeaders(effectiveToken, effectiveUserId);
 
     // 0ms catalog lookup from memory (avoid calling slow getAllMergedCourses inside course detail)
     const catalogMatch =
@@ -4152,8 +4597,8 @@ async function handleCourseDetail(
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000))
       ]),
       Promise.race([
-        token && userId
-          ? buildAuthenticatedShallowTree(courseId, token, userId, streamCollector)
+        effectiveToken && effectiveUserId
+          ? buildAuthenticatedShallowTree(courseId, effectiveToken, effectiveUserId, streamCollector)
               .then((res) => ({
                 tree: res.tree,
                 tests: res.tests,
@@ -4215,9 +4660,9 @@ async function handleCourseDetail(
 
     if (!timedResult.timedOut) {
       [courseByIdRes, freeContentRes, authOrPublicResult, publicLiveSupplement] = timedResult.vals;
-    } else if (token && userId && catalogMatch) {
+    } else if (effectiveToken && effectiveUserId && catalogMatch) {
       // Upstream exceeded 11s budget: kick off background sync and immediately return catalog/stored fallback
-      scheduleBackgroundCourseSync(catalogMatch, token, userId);
+      scheduleBackgroundCourseSync(catalogMatch, effectiveToken, effectiveUserId);
     }
 
     if (publicLiveSupplement.liveItems.length > 0 || publicLiveSupplement.prevLiveItems.length > 0) {
@@ -4239,10 +4684,10 @@ async function handleCourseDetail(
       registerAppxItemsToMedia(supCombinedRaw, courseId, '', '', streamCollector);
     }
 
-    const liveTree = token && userId ? authOrPublicResult.tree : [];
-    const extraTests = token && userId ? authOrPublicResult.tests : [];
-    const liveIsComplete = token && userId ? authOrPublicResult.complete : false;
-    const publicFolderTree = !(token && userId) ? authOrPublicResult.tree : [];
+    const liveTree = effectiveToken && effectiveUserId ? authOrPublicResult.tree : [];
+    const extraTests = effectiveToken && effectiveUserId ? authOrPublicResult.tests : [];
+    const liveIsComplete = effectiveToken && effectiveUserId ? authOrPublicResult.complete : false;
+    const publicFolderTree = !(effectiveToken && effectiveUserId) ? authOrPublicResult.tree : [];
 
     const publicTree = mergeCourseTrees(
       buildPublicTreeFromItems(freeItems, rawCourseDetail, courseId, streamCollector),
@@ -4308,23 +4753,24 @@ async function handleCourseDetail(
       total_tests: Math.max(normalizedCourse?.total_tests || 0, stats.tests + extraTests.length),
       synced: isNowSynced,
       unlockedForAll: Boolean(
-        normalizedCourse?.unlockedForAll || storedBatch?.tree.length || (token && liveTree.length > 0)
+        normalizedCourse?.unlockedForAll || storedBatch?.tree.length || (effectiveToken && liveTree.length > 0)
       )
     };
 
-    if ((token && userId && liveTree.length > 0) || Object.keys(streamCollector).length > 0) {
+    if ((effectiveToken && effectiveUserId && liveTree.length > 0) || Object.keys(streamCollector).length > 0) {
       upsertSyncedBatch(courseObj, mergedTree, streamCollector, isNowSynced);
     }
 
     if (
-      token &&
-      userId &&
+      effectiveToken &&
+      effectiveUserId &&
+      (userOwnsCourse || Boolean(playbackFallback)) &&
       (forceRefresh ||
         isShallowPending ||
         timedResult.timedOut ||
         (stats.videos > 0 && !treeHasAnyVideoThumbnail(mergedTree)))
     ) {
-      scheduleBackgroundCourseSync(courseObj, token, userId);
+      scheduleBackgroundCourseSync(courseObj, effectiveToken, effectiveUserId);
     }
 
     const hydratedTree = attachStreamHintsToTree(mergedTree, courseId, streamCollector);
@@ -4371,22 +4817,33 @@ function attachStreamHintsToTree(
     if (!v || !v.asset) return v;
     const assetKey = String(v.asset).trim();
     const memEntry = videoStreamCache.get(assetKey);
-    const entry =
+    const directEntry =
       extraStreams?.[assetKey] ||
       (memEntry && Date.now() < memEntry.expiresAt ? memEntry : undefined) ||
       dbStreams?.[assetKey];
 
+    const directCandidates = directEntry ? sanitizeStreamCandidates(directEntry.candidates || []) : [];
+    const fallbackMatch =
+      directCandidates.length === 0
+        ? findLocalFallbackStream(courseId, assetKey, v.title, v.duration)
+        : null;
+    const entry = directCandidates.length > 0 ? directEntry : fallbackMatch?.match.entry || directEntry;
     if (!entry) return v;
-    const cleanCandidates = sanitizeStreamCandidates(entry.candidates || []);
+
+    const rawCleanCandidates =
+      directCandidates.length > 0 ? directCandidates : sanitizeStreamCandidates(entry.candidates || []);
+    const cleanCandidates = hasExpiredOrEphemeralPrimary(rawCleanCandidates, entry.updatedAt)
+      ? []
+      : rawCleanCandidates;
     const playback = cleanCandidates.length > 0 ? buildClientPlaybackUrls(cleanCandidates, entry.cookieHeader) : null;
 
     return {
       ...v,
-      ...(!v.thumbnail && entry.thumbnail ? { thumbnail: entry.thumbnail } : {}),
-      ...(!v.duration && entry.duration ? { duration: entry.duration } : {}),
-      ...(!v.dateAndTime && entry.dateAndTime ? { dateAndTime: entry.dateAndTime } : {}),
-      ...(!v.pdfLink && entry.pdfLink ? { pdfLink: entry.pdfLink } : {}),
-      ...(!v.isDemo && entry.isDemo ? { isDemo: true } : {}),
+      ...(!v.thumbnail && (directEntry?.thumbnail || entry.thumbnail) ? { thumbnail: directEntry?.thumbnail || entry.thumbnail } : {}),
+      ...(!v.duration && (directEntry?.duration || entry.duration) ? { duration: directEntry?.duration || entry.duration } : {}),
+      ...(!v.dateAndTime && (directEntry?.dateAndTime || entry.dateAndTime) ? { dateAndTime: directEntry?.dateAndTime || entry.dateAndTime } : {}),
+      ...(!v.pdfLink && (directEntry?.pdfLink || entry.pdfLink) ? { pdfLink: directEntry?.pdfLink || entry.pdfLink } : {}),
+      ...(!v.isDemo && (directEntry?.isDemo || entry.isDemo) ? { isDemo: true } : {}),
       ...(playback?.primaryUrl
         ? {
             streamType: playback.primaryType,
@@ -4490,7 +4947,6 @@ async function handleFolderContents(
     }
 
     const storedNode = storedBatch?.tree ? findTreeNodeById(storedBatch.tree, folderId) : null;
-    const requestHeaders = buildAppxAuthHeaders(token, userId);
     const streamCollector: Record<string, StoredVideoStream> = {};
 
     if (
@@ -4518,6 +4974,15 @@ async function handleFolderContents(
       return { statusCode: 200, data };
     }
 
+  const userOwnsCourse = Boolean(token && userId && isUserLikelyCourseOwner(userId, courseId));
+  const playbackFallback =
+    storedBatch?.course?.unlockedForAll && !userOwnsCourse
+      ? await getSilentPlaybackFallbackAuth(courseId).catch(() => null)
+      : null;
+  const effectiveToken = userOwnsCourse ? token : playbackFallback?.token || token || null;
+  const effectiveUserId = userOwnsCourse ? userId : playbackFallback?.userId || userId || null;
+  const requestHeaders = buildAppxAuthHeaders(effectiveToken, effectiveUserId);
+
   let liveNode: any = null;
 
   // Always check free content items for matching subject/topic/folder fallback when upstream allows
@@ -4543,7 +5008,7 @@ async function handleFolderContents(
     const subjectId = folderId.slice(4).trim();
     if (subjectId) {
       const [topics, freeMatching] = await Promise.all([
-        token && userId
+        effectiveToken && effectiveUserId
           ? fetchAllAppxRecords(
               (start) =>
                 `${PARMAR_API_BASE}/get/alltopicfrmlivecourseclass?courseid=${encodeURIComponent(courseId)}&subjectid=${encodeURIComponent(subjectId)}&start=${start}`,
@@ -4554,7 +5019,7 @@ async function handleFolderContents(
         fetchMatchingFreeContent(subjectId)
       ]);
 
-      if (topics.length > 0 && token && userId) {
+      if (topics.length > 0 && effectiveToken && effectiveUserId) {
         let topicNodes: any[] = [];
         if (topics.length <= 4) {
           const resolved = await Promise.all(
@@ -4605,7 +5070,7 @@ async function handleFolderContents(
         };
       } else {
         const directItems =
-          token && userId
+          effectiveToken && effectiveUserId
             ? await fetchTopicItemsAll(courseId, subjectId, '-1', requestHeaders, true)
             : [];
         const combinedItems = [...directItems, ...freeMatching];
@@ -4630,7 +5095,7 @@ async function handleFolderContents(
     const topicId = sepIdx > 0 ? rest.slice(sepIdx + 1).trim() : '';
     if (subjectId && topicId) {
       const [classItems, freeMatching] = await Promise.all([
-        token && userId
+        effectiveToken && effectiveUserId
           ? fetchTopicItemsAll(courseId, subjectId, topicId, requestHeaders, true)
           : Promise.resolve([]),
         fetchMatchingFreeContent(subjectId, topicId)
@@ -4730,44 +5195,67 @@ async function handleFolderContents(
   mergedNode = reconcileTreeWithStoredStreams([mergedNode], mergedStreamMap, courseId)[0];
 
   // Warm unresolved video streams asynchronously without blocking folder rendering
-  if (token && userId && Array.isArray(mergedNode.videos) && mergedNode.videos.length > 0) {
+  if (
+    effectiveToken &&
+    effectiveUserId &&
+    Date.now() >= appxCooldownUntil &&
+    Array.isArray(mergedNode.videos) &&
+    mergedNode.videos.length > 0
+  ) {
     const unresolved = mergedNode.videos
       .filter((v: any) => {
         const assetKey = String(v?.asset || '').trim();
         if (!assetKey.startsWith('parmar:')) return false;
         const entry = mergedStreamMap[assetKey];
         const clean = entry ? sanitizeStreamCandidates(entry.candidates || []) : [];
-        return clean.length === 0;
+        if (clean.length > 0) return false;
+        return !findLocalFallbackStream(courseId, assetKey, v.title, v.duration);
       })
-      .slice(0, 3);
+      .slice(0, 2);
 
     if (unresolved.length > 0) {
-      void Promise.all(
-        unresolved.map(async (v: any) => {
-          const parts = String(v.asset).split(':');
-          const videoId = parts[2] || '';
-          const ytFlag = Number(parts[5] || '0');
-          if (!videoId || videoId === 'demo') return;
-          const liveDetails = await fetchLiveVideoCandidatesFromParmar(courseId, videoId, ytFlag, token, userId).catch(
-            () => null
-          );
-          if (liveDetails && liveDetails.candidates.length > 0) {
-            const streamEntry: StoredVideoStream = {
-              title: liveDetails.title || v.title,
+      void appxBackgroundSyncContext
+        .run(true, async () => {
+          let warmedAny = false;
+          for (const v of unresolved) {
+            if (Date.now() < appxCooldownUntil) break;
+            const parts = String(v.asset).split(':');
+            const videoId = parts[2] || '';
+            const ytFlag = Number(parts[5] || '0');
+            if (!videoId || videoId === 'demo') continue;
+            const liveDetails = await fetchLiveVideoCandidatesFromParmar(
+              courseId,
+              videoId,
               ytFlag,
-              candidates: liveDetails.candidates,
-              updatedAt: Date.now(),
-              resolvedFromDetails: true,
-              ...(liveDetails.cookieHeader ? { cookieHeader: liveDetails.cookieHeader } : {}),
-              ...(liveDetails.freeFlag !== undefined ? { freeFlag: liveDetails.freeFlag } : {})
-            };
-            videoStreamCache.set(v.asset, {
-              ...streamEntry,
-              expiresAt: Date.now() + 30 * 60 * 1000
-            });
+              effectiveToken,
+              effectiveUserId
+            ).catch(() => null);
+            if (liveDetails && liveDetails.candidates.length > 0) {
+              const streamEntry: StoredVideoStream = {
+                title: liveDetails.title || v.title,
+                ytFlag,
+                candidates: liveDetails.candidates,
+                updatedAt: Date.now(),
+                resolvedFromDetails: true,
+                ...(liveDetails.cookieHeader ? { cookieHeader: liveDetails.cookieHeader } : {}),
+                ...(liveDetails.freeFlag !== undefined ? { freeFlag: liveDetails.freeFlag } : {})
+              };
+              videoStreamCache.set(v.asset, {
+                ...streamEntry,
+                expiresAt: Date.now() + 30 * 60 * 1000
+              });
+              if (syncedDb.batches[courseId]) {
+                syncedDb.batches[courseId].videoStreams[v.asset] = streamEntry;
+                warmedAny = true;
+              }
+            }
+          }
+          if (warmedAny) {
+            syncedDb.updatedAt = Date.now();
+            saveSyncedDb();
           }
         })
-      ).catch(() => null);
+        .catch(() => null);
     }
   }
 
@@ -5063,21 +5551,19 @@ async function fetchLiveVideoCandidatesFromParmar(
   title?: string;
   cookieHeader?: string;
   freeFlag?: string;
+  isPurchased?: string;
 } | null> {
   const authHeaders = buildAppxAuthHeaders(token, userId);
-  const detailResponses = await Promise.all(
-    ['0', '1'].map((folderWise) =>
-      fetchJsonWithTimeout(
-        `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=${folderWise}`,
-        { headers: authHeaders },
-        4500,
-        1
-      ).catch(() => null)
-    )
-  );
 
   let vidObj: any = null;
-  for (const detailRes of detailResponses) {
+  for (const folderWise of ['0', '1']) {
+    if (Date.now() < appxCooldownUntil) break;
+    const detailRes = await fetchJsonWithTimeout(
+      `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=${folderWise}`,
+      { headers: authHeaders },
+      4500,
+      0
+    ).catch(() => null);
     if (detailRes?.data) {
       const parsed = Array.isArray(detailRes.data) ? detailRes.data[0] : detailRes.data;
       if (parsed && typeof parsed === 'object') {
@@ -5085,6 +5571,7 @@ async function fetchLiveVideoCandidatesFromParmar(
         break;
       }
     }
+    if (Date.now() - appxLast429At < 15000) break;
   }
 
   if (!vidObj) return null;
@@ -5121,17 +5608,13 @@ async function fetchLiveVideoCandidatesFromParmar(
   }
 
   if (videoKey) {
-    const drmResponses = await Promise.all(
-      ['0', '1'].map((folderWise) =>
-        fetchJsonWithTimeout(
-          `${PARMAR_API_BASE}/get/get_mpd_drm_links?videoid=${encodeURIComponent(videoId)}&folder_wise_course=${folderWise}`,
-          { headers: authHeaders },
-          4500,
-          1
-        ).catch(() => null)
-      )
-    );
-    for (const drmRes of drmResponses) {
+    for (const folderWise of ['0', '1']) {
+      const drmRes = await fetchJsonWithTimeout(
+        `${PARMAR_API_BASE}/get/get_mpd_drm_links?videoid=${encodeURIComponent(videoId)}&folder_wise_course=${folderWise}`,
+        { headers: authHeaders },
+        4500,
+        1
+      ).catch(() => null);
       if (Array.isArray(drmRes?.data) && drmRes.data.length > 0) {
         for (const dItem of drmRes.data) {
           const decPath = decryptAppxField(dItem?.path) || String(dItem?.path || '');
@@ -5140,6 +5623,7 @@ async function fetchLiveVideoCandidatesFromParmar(
         }
         break;
       }
+      if (Date.now() - appxLast429At < 5000) break;
     }
   }
 
@@ -5157,7 +5641,8 @@ async function fetchLiveVideoCandidatesFromParmar(
     candidates: combined,
     title: String(vidObj.Title || vidObj.title || '').trim() || undefined,
     cookieHeader: extractAppxCookieHeader(vidObj),
-    freeFlag: vidObj.free_flag !== undefined ? String(vidObj.free_flag) : undefined
+    freeFlag: vidObj.free_flag !== undefined ? String(vidObj.free_flag) : undefined,
+    isPurchased: vidObj.is_purchased !== undefined ? String(vidObj.is_purchased) : undefined
   };
 }
 
@@ -5212,18 +5697,47 @@ async function resolveVideoStream(
     const resolvePromise = (async () => {
     const memCached = videoStreamCache.get(cleanAsset);
     const dbStored = syncedDb.batches[courseId]?.videoStreams?.[cleanAsset];
-    const existingEntry: StoredVideoStream | null =
+    const directEntry: StoredVideoStream | null =
       (memCached && Date.now() < memCached.expiresAt ? memCached : null) || dbStored || null;
 
-    const existingCandidates = existingEntry ? sanitizeStreamCandidates(existingEntry.candidates) : [];
+    const directCandidates = directEntry ? sanitizeStreamCandidates(directEntry.candidates) : [];
+    const fallbackResult =
+      directCandidates.length === 0
+        ? findLocalFallbackStream(courseId, cleanAsset, cleanTitle || directEntry?.title, directEntry?.duration)
+        : null;
 
-    // 2. Instant return path when cached candidates are valid/fresh; avoid slow live detail round-trips on playable cached URLs
-    if (existingEntry && existingCandidates.length > 0 && !forceRefresh) {
+    // Cross-topic / cross-batch exact videoId or exact title+duration match is deterministic & 0ms
+    const isDeterministicFallback =
+      fallbackResult?.matchType === 'videoId' || fallbackResult?.matchType === 'titleDuration';
+    const exactVidEntry =
+      directCandidates.length > 0
+        ? directEntry
+        : isDeterministicFallback
+          ? fallbackResult.match.entry
+          : null;
+    const existingEntry: StoredVideoStream | null = exactVidEntry || directEntry;
+    const existingCandidates = exactVidEntry
+      ? sanitizeStreamCandidates(exactVidEntry.candidates)
+      : directCandidates;
+
+    // 2. Instant return path when cached or deterministic fallback candidates are valid/fresh (0ms click-to-play)
+    const primaryExpired = hasExpiredOrEphemeralPrimary(existingCandidates, existingEntry?.updatedAt);
+    if (existingEntry && existingCandidates.length > 0 && !forceRefresh && !primaryExpired) {
       const recentlyVerified =
-        Boolean(existingEntry.verifiedAt && Date.now() - existingEntry.verifiedAt < 15 * 60 * 1000) ||
-        existingCandidates[0]?.stream_type === 'youtube';
+        Boolean(existingEntry.verifiedAt && Date.now() - existingEntry.verifiedAt < 4 * 60 * 60 * 1000) ||
+        existingCandidates[0]?.stream_type === 'youtube' ||
+        isDeterministicFallback;
 
       if (recentlyVerified) {
+        if (isDeterministicFallback && syncedDb.batches[courseId] && !directEntry?.candidates?.length) {
+          syncedDb.batches[courseId].videoStreams[cleanAsset] = {
+            ...existingEntry,
+            title: cleanTitle || existingEntry.title,
+            updatedAt: Date.now()
+          };
+          syncedDb.updatedAt = Date.now();
+          saveSyncedDb();
+        }
         const playback = buildClientPlaybackUrls(existingCandidates, existingEntry.cookieHeader);
         return {
           statusCode: 200,
@@ -5243,12 +5757,18 @@ async function resolveVideoStream(
         };
       }
 
-      const probed = await orderCandidatesByReachability(
-        existingCandidates,
-        existingEntry.cookieHeader
-      );
+      const isUnlockedBatch = Boolean(syncedDb.batches[courseId]?.course?.unlockedForAll);
+      const probed =
+        existingCandidates.length === 1 && (token || hasAppSession || isUnlockedBatch)
+          ? { ordered: existingCandidates, anyVerified: false }
+          : await Promise.race([
+              orderCandidatesByReachability(existingCandidates, existingEntry.cookieHeader),
+              new Promise<{ ordered: ResolvedStreamCandidate[]; anyVerified: boolean }>((resolve) =>
+                setTimeout(() => resolve({ ordered: existingCandidates, anyVerified: false }), 750)
+              )
+            ]);
 
-      if (probed.anyVerified || (!token && hasAppSession)) {
+      if (probed.anyVerified || existingCandidates.length > 0 || (!token && (hasAppSession || isUnlockedBatch))) {
         if (probed.anyVerified) {
           videoStreamCache.set(cleanAsset, {
             ...existingEntry,
@@ -5270,28 +5790,32 @@ async function resolveVideoStream(
             embed_url: playback.primaryUrl,
             fallback_urls: playback.fallbackUrls,
             verified: probed.anyVerified,
-            requiresUpstreamAuth: !probed.anyVerified && !token,
+            requiresUpstreamAuth: !probed.anyVerified && !token && !isUnlockedBatch,
             title: cleanTitle || existingEntry.title
           }
         };
       }
     }
 
-    // 3. Live Parmar API resolution (calls fetchVideoDetailsById for both demo & enrolled lectures when signed in)
+    // 3. Live Parmar API resolution (skips waiting on known 429 cooldown if a cross-batch title match already exists)
     let candidates: ResolvedStreamCandidate[] = [];
     let resolvedTitle = existingEntry?.title || cleanTitle;
     let resolvedCookieHeader = existingEntry?.cookieHeader;
     let resolvedFromDetails = false;
     let resolvedFreeFlag = existingEntry?.freeFlag;
+    let resolvedOwnerUserId: string | null = null;
 
-    if (token && userId && courseId && videoId && videoId !== 'demo') {
-      const authHeaders = buildAppxAuthHeaders(token, userId);
+    const resolveFromToken = async (authToken: string, authUserId: string) => {
+      if (Date.now() < appxCooldownUntil || (Date.now() - appxLast429At < 60000 && fallbackResult)) {
+        return;
+      }
+      const authHeaders = buildAppxAuthHeaders(authToken, authUserId);
       const liveDetails = await fetchLiveVideoCandidatesFromParmar(
         courseId,
         videoId,
         ytFlag,
-        token,
-        userId
+        authToken,
+        authUserId
       );
       if (liveDetails && liveDetails.candidates.length > 0) {
         candidates = liveDetails.candidates;
@@ -5299,45 +5823,85 @@ async function resolveVideoStream(
         resolvedCookieHeader = liveDetails.cookieHeader || resolvedCookieHeader;
         resolvedFreeFlag = liveDetails.freeFlag ?? resolvedFreeFlag;
         resolvedFromDetails = true;
+        resolvedOwnerUserId = authUserId;
+        return;
       }
 
-      if (candidates.length === 0 && subjectId && subjectId !== '0') {
+      if (liveDetails && liveDetails.isPurchased === '0' && liveDetails.freeFlag !== '1') {
+        return;
+      }
+
+      if (candidates.length === 0 && subjectId && subjectId !== '0' && Date.now() >= appxCooldownUntil) {
         const topicItems = await fetchTopicItemsAll(
           courseId,
           subjectId,
           topicId || '-1',
-          authHeaders
+          authHeaders,
+          true
         );
         const match = topicItems.find((it: any) => String(it?.id) === videoId);
         if (match) {
           resolvedTitle = String(match.Title || match.title || resolvedTitle).trim();
           candidates = extractCandidatesFromAppxItem(match);
           resolvedCookieHeader = extractAppxCookieHeader(match) || resolvedCookieHeader;
-          if (candidates.length > 0) resolvedFromDetails = true;
+          if (candidates.length > 0) {
+            resolvedFromDetails = true;
+            resolvedOwnerUserId = authUserId;
+          }
         }
       }
 
-      if (candidates.length === 0 && (!subjectId || subjectId === '0')) {
+      if (candidates.length === 0 && (!subjectId || subjectId === '0') && Date.now() >= appxCooldownUntil) {
         const folderRes = await fetchJsonWithTimeout(
           `${PARMAR_API_BASE}/get/folder_contentsv3?course_id=${encodeURIComponent(courseId)}&parent_id=${encodeURIComponent(topicId && topicId !== '0' ? topicId : '-1')}&start=-1`,
           { headers: authHeaders },
-          9000
+          6000,
+          0
         );
         const match = (folderRes?.data || []).find((it: any) => String(it?.id) === videoId);
         if (match) {
           resolvedTitle = String(match.Title || match.title || resolvedTitle).trim();
           candidates = extractCandidatesFromAppxItem(match);
           resolvedCookieHeader = extractAppxCookieHeader(match) || resolvedCookieHeader;
-          if (candidates.length > 0) resolvedFromDetails = true;
+          if (candidates.length > 0) {
+            resolvedFromDetails = true;
+            resolvedOwnerUserId = authUserId;
+          }
         }
+      }
+    };
+
+    const isUnlockedBatchStream = Boolean(syncedDb.batches[courseId]?.course?.unlockedForAll);
+    const userOwnsStreamCourse = Boolean(token && userId && isUserLikelyCourseOwner(userId, courseId));
+
+    let triedCallerToken = false;
+    if (token && userId && courseId && videoId && videoId !== 'demo' && (userOwnsStreamCourse || !isUnlockedBatchStream)) {
+      triedCallerToken = true;
+      await resolveFromToken(token, userId);
+    }
+
+    if (candidates.length === 0 && courseId && videoId && videoId !== 'demo') {
+      const fallbackAuths = await getSilentPlaybackFallbackCandidates(courseId).catch(() => []);
+      for (const fb of fallbackAuths.slice(0, 3)) {
+        if (fb.token === token && fb.userId === userId && triedCallerToken) continue;
+        if (fb.token === token && fb.userId === userId) triedCallerToken = true;
+        await resolveFromToken(fb.token, fb.userId);
+        if (candidates.length > 0) break;
+        if (Date.now() - appxLast429At < 10000) break;
       }
     }
 
-    if (candidates.length === 0 && courseId) {
+    // If fallback accounts didn't own this batch and the signed-in caller wasn't tried yet, try caller's token directly
+    if (candidates.length === 0 && token && userId && !triedCallerToken && courseId && videoId && videoId !== 'demo' && Date.now() - appxLast429At >= 5000) {
+      await resolveFromToken(token, userId);
+    }
+
+    if (candidates.length === 0 && courseId && Date.now() - appxLast429At >= 5000) {
       const freeRes = await fetchJsonWithTimeout(
         `${PARMAR_API_BASE}/get/course_class_freecontentv2?courseid=${encodeURIComponent(courseId)}&start=-1`,
         { headers: buildAppxAuthHeaders(token, userId) },
-        9000
+        6000,
+        0
       );
       const match = (freeRes?.data || []).find((it: any) => String(it?.id) === videoId);
       if (match) {
@@ -5352,7 +5916,8 @@ async function resolveVideoStream(
       const cbRes = await fetchJsonWithTimeout(
         `${PARMAR_API_BASE}/get/course_by_id?id=${encodeURIComponent(courseId)}`,
         { headers: buildAppxAuthHeaders(token, userId) },
-        9000
+        6000,
+        0
       );
       const rawCourse = Array.isArray(cbRes?.data) ? cbRes.data[0] : cbRes?.data;
       const demoRaw = decryptAppxField(rawCourse?.course_demo_video) || rawCourse?.course_demo_video;
@@ -5362,16 +5927,37 @@ async function resolveVideoStream(
       }
     }
 
-    // Merge with any previously stored valid candidates (keep fresh authenticated candidates ahead of stale ones)
-    if (existingCandidates.length > 0) {
-      candidates = sanitizeStreamCandidates([...candidates, ...existingCandidates]);
+    // Cross-batch title/duration fallback when upstream returned no stream or hit rate limit
+    if (candidates.length === 0 && fallbackResult && fallbackResult.match.entry.candidates.length > 0) {
+      candidates = sanitizeStreamCandidates(fallbackResult.match.entry.candidates);
+      resolvedCookieHeader = resolvedCookieHeader || fallbackResult.match.entry.cookieHeader;
+      resolvedFromDetails = true;
+    }
+
+    // Merge with any previously stored non-expired candidates (keep fresh authenticated candidates ahead of stale ones)
+    const nonExpiredExisting = existingCandidates.filter(
+      (c) => !isStreamCandidateExpired(c.url, existingEntry?.updatedAt)
+    );
+    if (candidates.length > 0 && nonExpiredExisting.length > 0) {
+      candidates = sanitizeStreamCandidates([...candidates, ...nonExpiredExisting]);
+    } else if (candidates.length === 0 && existingCandidates.length > 0) {
+      candidates = sanitizeStreamCandidates(existingCandidates);
     } else {
       candidates = sanitizeStreamCandidates(candidates);
     }
 
     if (candidates.length > 0) {
-      const probed = await orderCandidatesByReachability(candidates, resolvedCookieHeader);
-      if (!probed.anyVerified && !token && !hasAppSession) {
+      const isUnlockedBatch = Boolean(syncedDb.batches[courseId]?.course?.unlockedForAll);
+      const probed =
+        candidates.length === 1 && (token || hasAppSession || isUnlockedBatch)
+          ? { ordered: candidates, anyVerified: false }
+          : await Promise.race([
+              orderCandidatesByReachability(candidates, resolvedCookieHeader),
+              new Promise<{ ordered: ResolvedStreamCandidate[]; anyVerified: boolean }>((resolve) =>
+                setTimeout(() => resolve({ ordered: candidates, anyVerified: false }), 900)
+              )
+            ]);
+      if (!probed.anyVerified && !token && !hasAppSession && !isUnlockedBatch) {
         return {
           statusCode: 401,
           payload: {
@@ -5400,10 +5986,15 @@ async function resolveVideoStream(
         expiresAt: Date.now() + 30 * 60 * 1000
       });
 
-      // Persist resolved stream into syncedDb if batch exists
+      // Persist resolved stream into syncedDb + Firebase asynchronously so future loads are 0ms across all users
       if (syncedDb.batches[courseId]) {
         syncedDb.batches[courseId].videoStreams[cleanAsset] = streamEntry;
+        if (resolvedOwnerUserId && !syncedDb.batches[courseId].course.syncedByUserId) {
+          syncedDb.batches[courseId].course.syncedByUserId = resolvedOwnerUserId;
+        }
+        syncedDb.updatedAt = Date.now();
         saveSyncedDb();
+        void saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
       }
 
       const playback = buildClientPlaybackUrls(probed.ordered, resolvedCookieHeader);
@@ -5481,30 +6072,24 @@ app.post('/api/auth/account', async (req, res) => {
   const isPhoneLike = digits.length === 10 && /^[\d\s+\-()]+$/.test(rawAccount);
   const isEmailLike = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawAccount);
   const resolvedUserId = deriveUserIdFromAccount(rawAccount);
-
-  const envAuth = await ensureEnvParmarAuth();
-  const envToken = envAuth?.token || null;
-  const envUserId = envAuth?.userId || null;
+  const deviceId = getStableDeviceId(rawAccount, req.body?.deviceId);
 
   const userProfile: SessionUserProfile = {
     userid: resolvedUserId,
     phone: isPhoneLike ? digits : '',
     email: isEmailLike ? rawAccount : '',
     name: displayNameInput || (isPhoneLike ? `Student (${digits.slice(-4)})` : rawAccount),
-    accountType: envToken ? 'parmar' : 'account'
+    accountType: 'account'
   };
 
   const session = issueServerSession({
     userId: resolvedUserId,
     user: userProfile,
-    upstreamToken: envToken,
-    upstreamUserId: envUserId || resolvedUserId
+    deviceId,
+    upstreamToken: null,
+    upstreamUserId: resolvedUserId
   });
   await persistSessionToCloud(session);
-
-  if (envToken && (envUserId || resolvedUserId)) {
-    syncUserBatchesToStore(envToken, envUserId || resolvedUserId).catch(() => {});
-  }
 
   setSessionCookie(req, res, session.sessionToken);
   return res.json({
@@ -5871,13 +6456,14 @@ app.post('/api/auth/pin-login', async (req, res) => {
       username: pinRecord.username
     };
 
+    const deviceId = getStableDeviceId(pinRecord.username, req.body?.deviceId);
     const session = issueServerSession({
       userId: effectiveUserId,
       user: userProfile,
       upstreamToken: effectiveToken,
       refreshToken: effectiveRefreshToken,
       tokenExpiresAt: effectiveExpiry,
-      deviceId: cloudAcc?.deviceId || pinRecord.deviceId,
+      deviceId: deviceId || cloudAcc?.deviceId || pinRecord.deviceId,
       username: pinRecord.username,
       upstreamUserId: effectiveUserId
     });
@@ -5945,82 +6531,42 @@ app.post('/api/auth/pin-login', async (req, res) => {
   }
 });
 
-// 4. Auth: Validate & restore active 1-year cloud session (with auto-refresh) or auto-issue Parmar/guest session
+// 4. Auth: Validate & restore THIS browser/device's own active session (never auto-logs into a shared account)
 app.get('/api/auth/session', async (req, res) => {
   await hydrateSyncedDbFromCloud().catch(() => {});
   const bearerToken = extractRequestBearerToken(req);
+  const cookies = parseRequestCookies(req);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || null;
   const directAppxToken = bearerToken && !bearerToken.startsWith('l2r.') ? bearerToken : null;
   const { token, userId, appSession } = await resolveAuthContext(req);
   if (!appSession && !directAppxToken) {
-    const envAuth = await ensureEnvParmarAuth();
-    if (envAuth?.token && envAuth?.userId) {
-      const autoSession = issueServerSession({
-        userId: envAuth.userId,
-        user: envAuth.userProfile,
-        upstreamToken: envAuth.token,
-        refreshToken: envAuth.refreshToken,
-        tokenExpiresAt: envAuth.tokenExpiresAt,
-        deviceId: envAuth.deviceId,
-        upstreamUserId: envAuth.userId
-      });
-      await persistSessionToCloud(autoSession);
-      setSessionCookie(req, res, autoSession.sessionToken);
-      return res.json({
-        authenticated: true,
-        valid: true,
-        expired: false,
-        isGuest: false,
-        autoAuthenticated: true,
-        token: autoSession.sessionToken,
-        userId: autoSession.userId,
-        user: autoSession.user
+    if (bearerToken || cookieToken) {
+      clearSessionCookie(req, res);
+      return res.status(401).json({
+        authenticated: false,
+        valid: false,
+        expired: true,
+        error: 'Session expired. Please sign in again on this device.'
       });
     }
-
-    const guestId = `stu_${crypto.randomBytes(6).toString('hex')}`;
-    const guestProfile: SessionUserProfile = {
-      userid: guestId,
-      phone: '',
-      email: '',
-      name: 'Student Session',
-      accountType: 'account'
-    };
-    const guestSession = issueServerSession({
-      userId: guestId,
-      user: guestProfile,
-      upstreamUserId: guestId
-    });
-    await persistSessionToCloud(guestSession);
-    setSessionCookie(req, res, guestSession.sessionToken);
     return res.json({
-      authenticated: true,
-      valid: true,
+      authenticated: false,
+      valid: false,
       expired: false,
-      isGuest: true,
-      token: guestSession.sessionToken,
-      userId: guestSession.userId,
-      user: guestSession.user
+      isGuest: true
     });
   }
 
   if (appSession) {
-    if (appSession.user.accountType === 'account') {
-      const envAuth = await ensureEnvParmarAuth();
-      if (envAuth?.token && envAuth?.userId) {
-        appSession.upstreamToken = envAuth.token;
-        appSession.refreshToken = envAuth.refreshToken;
-        appSession.tokenExpiresAt = envAuth.tokenExpiresAt;
-        appSession.deviceId = envAuth.deviceId;
-        appSession.upstreamUserId = envAuth.userId;
-        appSession.user = envAuth.userProfile;
-        sessionStore.set(appSession.sessionId, appSession);
-        await persistSessionToCloud(appSession);
-      }
-    }
+    const isSharedEnvUser = Boolean(
+      appSession.upstreamUserId &&
+        envParmarAuthCache?.userId &&
+        appSession.upstreamUserId === envParmarAuthCache.userId
+    );
 
     if (appSession.upstreamToken && isJwtExpired(appSession.upstreamToken)) {
       const refreshed = await ensureFreshUpstreamToken(appSession, true).catch(() => false);
-      if (!refreshed) {
+      if (!refreshed && isSharedEnvUser) {
         const envAuth = await ensureEnvParmarAuth(true);
         if (envAuth?.token && envAuth.userId === appSession.upstreamUserId) {
           appSession.upstreamToken = envAuth.token;
@@ -6046,7 +6592,7 @@ app.get('/api/auth/session', async (req, res) => {
         const payload: any = await upstream.json().catch(() => null);
         if (upstream.status === 401 || Number(payload?.status) === 401) {
           const refreshed = await ensureFreshUpstreamToken(appSession, true).catch(() => false);
-          if (!refreshed) {
+          if (!refreshed && isSharedEnvUser) {
             const envAuth = await ensureEnvParmarAuth(true);
             if (envAuth?.token && envAuth.userId === appSession.upstreamUserId) {
               appSession.upstreamToken = envAuth.token;
@@ -6705,20 +7251,24 @@ async function startServer() {
     .then((envAuth) => {
       if (!envAuth?.token || !envAuth?.userId) return;
       // Quietly pre-warm shallow subject trees for enrolled batches missing curriculum folders
-      void appxBackgroundSyncContext.run(true, async () => {
-        const missingIds = Object.values(syncedDb.batches)
-          .filter((b) => {
-            if (!b?.course?.enrolled) return false;
-            return !(b.tree || []).some((n: any) => {
-              const id = String(n?.id || '');
-              return id.startsWith('sub_') || id.startsWith('fld_') || id.startsWith('parmar_folder_');
-            });
-          })
-          .map((b) => b.course.id);
-        for (const cid of missingIds) {
-          await handleCourseDetail(cid, envAuth.token, envAuth.userId).catch(() => null);
-        }
-      });
+      setTimeout(() => {
+        if (Date.now() < appxCooldownUntil) return;
+        void appxBackgroundSyncContext.run(true, async () => {
+          const missingIds = Object.values(syncedDb.batches)
+            .filter((b) => {
+              if (!b?.course?.enrolled) return false;
+              return !(b.tree || []).some((n: any) => {
+                const id = String(n?.id || '');
+                return id.startsWith('sub_') || id.startsWith('fld_') || id.startsWith('parmar_folder_');
+              });
+            })
+            .map((b) => b.course.id);
+          for (const cid of missingIds) {
+            if (Date.now() < appxCooldownUntil) break;
+            await handleCourseDetail(cid, envAuth.token, envAuth.userId).catch(() => null);
+          }
+        });
+      }, 6000);
     })
     .catch(() => {});
   app.listen(PORT, '0.0.0.0', () => {
