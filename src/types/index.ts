@@ -33,6 +33,8 @@ export interface LectureVideo {
   duration?: string;
   dateAndTime?: string;
   pdfLink?: string;
+  hasPdf?: boolean;
+  pdfRef?: string;
   streamUrl?: string;
   streamType?: 'hls' | 'mp4' | 'youtube' | 'direct' | 'tpstreams';
   fallbackUrls?: string[];
@@ -56,6 +58,8 @@ export interface LecturePdf {
   title: string;
   link?: string;
   url?: string;
+  hasPdf?: boolean;
+  pdfRef?: string;
   thumbnail?: string;
   dateAndTime?: string;
 }
@@ -70,6 +74,8 @@ export interface TreeNode {
   pdfs?: LecturePdf[];
   tests?: any[];
   total_items?: number;
+  total_videos?: number;
+  videos_has_more?: boolean;
 }
 
 export interface BatchDailyNotice {
@@ -93,6 +99,7 @@ export interface CourseDetailResponse {
   folder_content?: any;
   liveClasses?: LiveClassItem[];
   dailyUpdates?: BatchDailyNotice[];
+  server_updated_at?: number;
 }
 
 export interface SearchIndexItem {
@@ -122,6 +129,8 @@ export interface LiveClassItem {
   thumbnail?: string;
   asset: string;
   pdfLink?: string;
+  hasPdf?: boolean;
+  pdfRef?: string;
   startTime?: string;
   status: 'live' | 'upcoming' | 'recorded';
   isLive?: boolean;
@@ -138,7 +147,9 @@ export interface DailyUpdateCA {
   title: string;
   date?: string;
   thumbnail?: string;
-  pdfLink: string;
+  pdfLink?: string;
+  hasPdf?: boolean;
+  pdfRef?: string;
 }
 
 export interface DailyUpdateMagazine {
@@ -146,7 +157,9 @@ export interface DailyUpdateMagazine {
   title: string;
   description?: string;
   thumbnail?: string;
-  pdfLink: string;
+  pdfLink?: string;
+  hasPdf?: boolean;
+  pdfRef?: string;
   isSample?: boolean;
 }
 
@@ -156,6 +169,8 @@ export interface DailyUpdateNotice {
   date?: string;
   description?: string;
   pdfLink?: string;
+  hasPdf?: boolean;
+  pdfRef?: string;
 }
 
 export interface DailyUpdatesResponse {

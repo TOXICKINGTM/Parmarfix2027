@@ -17,6 +17,8 @@ import {
   saveCloudSession,
   getCloudSession,
   deleteCloudSession,
+  saveCloudDeviceStudyKey,
+  getCloudDeviceStudyKey,
   saveCloudBatch,
   loadAllCloudBatches,
   loadSingleCloudBatch,
@@ -25,6 +27,11 @@ import {
   verifyPinConstantTime,
   hashSessionToken
 } from './server/firebaseStore';
+import {
+  STUDY_KEY_DURATION_MS,
+  STUDY_KEY_VERIFY_URL,
+  isValidStudyKey
+} from './server/studyKeys';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,6 +46,7 @@ const PARMAR_FALLBACK_THUMB =
 const APPX_DEFAULT_KEY = Buffer.from('638udh3829162018', 'utf8');
 const APPX_DEFAULT_IV = Buffer.from('fedcba9876543210', 'utf8');
 const SESSION_COOKIE_NAME = 'l2r_sid';
+const STUDY_KEY_COOKIE_NAME = 'l2r_sk_pass';
 const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const STREAM_SEAL_KEY = crypto.createHash('sha256').update(`l2r-stream-seal:${SESSION_SECRET}`).digest();
@@ -398,6 +406,8 @@ const workingRefererByHost = new Map<string, { referer: string; expiresAt: numbe
 const m3u8RewriteCache = new Map<string, { body: string; expiresAt: number }>();
 const streamProxyAuthMap = new Map<string, StreamProxyAuthContext>();
 const encryptedPdfMetaMap = new Map<string, EncryptedPdfMeta>();
+const pdfRefMap = new Map<string, string>();
+const videoAssetRefMap = new Map<string, string>();
 const decryptedPdfCache = new Map<string, { buf: Buffer; expiresAt: number }>();
 const liveClassesCache = {
   value: null as CacheEntry<any> | null
@@ -1076,6 +1086,238 @@ async function persistSessionToCloud(session: ServerAuthSession): Promise<void> 
     expiresAt: session.expiresAt,
     updatedAt: Date.now()
   }).catch(() => false);
+}
+
+interface DeviceStudyUnlockRecord {
+  expiresAt: number;
+  passId: string;
+  verifiedAt: number;
+}
+
+const STUDY_KEYS_STATE_PATH = path.resolve(DATA_DIR, 'study_keys_state.json');
+// deviceId -> active 24h device unlock pass record
+const deviceUnlocks = new Map<string, DeviceStudyUnlockRecord>();
+const cloudDeviceKeyHydratedAt = new Map<string, number>();
+
+function normalizeStudyKeySubjectId(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s || !/^[a-zA-Z0-9_.:@-]{2,128}$/.test(s)) return '';
+  return s;
+}
+
+function loadDeviceStudyKeyStateFromDisk(): void {
+  try {
+    if (!fs.existsSync(STUDY_KEYS_STATE_PATH)) return;
+    const parsed = JSON.parse(fs.readFileSync(STUDY_KEYS_STATE_PATH, 'utf-8'));
+    const now = Date.now();
+    if (parsed && typeof parsed === 'object' && parsed.version === 3 && parsed.devices && typeof parsed.devices === 'object') {
+      for (const [rawDevId, rec] of Object.entries(parsed.devices as Record<string, any>)) {
+        const cleanDev = normalizeStudyKeySubjectId(rawDevId);
+        const passId = typeof rec?.passId === 'string' ? rec.passId.trim() : '';
+        const exp = Number(rec?.expiresAt);
+        const verifiedAt = Number(rec?.verifiedAt) || now;
+        if (cleanDev && passId && Number.isFinite(exp) && exp > now) {
+          deviceUnlocks.set(cleanDev, { expiresAt: exp, passId, verifiedAt });
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt or legacy state file
+  }
+}
+
+loadDeviceStudyKeyStateFromDisk();
+
+function saveStudyKeyStateToDisk(): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const now = Date.now();
+    const devicesOut: Record<string, DeviceStudyUnlockRecord> = {};
+    for (const [devId, rec] of deviceUnlocks.entries()) {
+      if (rec && rec.passId && rec.expiresAt > now) {
+        devicesOut[devId] = rec;
+      } else {
+        deviceUnlocks.delete(devId);
+      }
+    }
+    const tmpPath = `${STUDY_KEYS_STATE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ version: 3, devices: devicesOut }), 'utf-8');
+    fs.renameSync(tmpPath, STUDY_KEYS_STATE_PATH);
+  } catch {
+    // Keep in-memory map if filesystem is read-only
+  }
+}
+
+function signDeviceStudyPassToken(deviceId: string, expiresAt: number, passId: string): string {
+  const payloadB64 = Buffer.from(
+    JSON.stringify({ dev: deviceId, exp: expiresAt, jti: passId }),
+    'utf8'
+  ).toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`skd:${payloadB64}`)
+    .digest('base64url');
+  return `skd.${payloadB64}.${sigB64}`;
+}
+
+function parseAndVerifyDeviceStudyPassToken(
+  token: string | null | undefined
+): { deviceId: string; expiresAt: number; passId: string } | null {
+  if (!token || typeof token !== 'string' || !token.startsWith('skd.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`skd:${parts[1]}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(parts[2]);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    const deviceId = normalizeStudyKeySubjectId(parsed?.dev);
+    const passId = typeof parsed?.jti === 'string' ? parsed.jti.trim() : '';
+    const expiresAt = Number(parsed?.exp);
+    if (!deviceId || !passId || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      return null;
+    }
+    return { deviceId, expiresAt, passId };
+  } catch {
+    return null;
+  }
+}
+
+function setStudyKeyPassCookie(
+  req: express.Request,
+  res: express.Response,
+  token: string,
+  expiresAt: number
+): void {
+  const maxAgeSec = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${STUDY_KEY_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+    https ? 'SameSite=None' : 'SameSite=Lax'
+  ];
+  if (https) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearStudyKeyPassCookie(req: express.Request, res: express.Response): void {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${STUDY_KEY_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    https ? 'SameSite=None' : 'SameSite=Lax'
+  ];
+  if (https) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+async function issueDeviceStudyPass(
+  deviceId: string
+): Promise<{ deviceId: string; expiresAt: number; passId: string; passToken: string }> {
+  const cleanDevice = normalizeStudyKeySubjectId(deviceId) || `web_dev_${crypto.randomBytes(8).toString('hex')}`;
+  const now = Date.now();
+  const expiresAt = now + STUDY_KEY_DURATION_MS;
+  const passId = crypto.randomBytes(16).toString('hex');
+  const rec: DeviceStudyUnlockRecord = {
+    expiresAt,
+    passId,
+    verifiedAt: now
+  };
+  deviceUnlocks.set(cleanDevice, rec);
+  cloudDeviceKeyHydratedAt.set(cleanDevice, now);
+  saveStudyKeyStateToDisk();
+  await saveCloudDeviceStudyKey(cleanDevice, rec).catch(() => false);
+  const passToken = signDeviceStudyPassToken(cleanDevice, expiresAt, passId);
+  return { deviceId: cleanDevice, expiresAt, passId, passToken };
+}
+
+async function hydrateCloudDeviceStudyKey(deviceId: string): Promise<void> {
+  const now = Date.now();
+  const lastCheck = cloudDeviceKeyHydratedAt.get(deviceId) || 0;
+  if (now - lastCheck < 60 * 1000) return;
+  cloudDeviceKeyHydratedAt.set(deviceId, now);
+  const cloudRec = await getCloudDeviceStudyKey(deviceId).catch(() => null);
+  if (cloudRec && cloudRec.passId && cloudRec.expiresAt > now) {
+    const existing = deviceUnlocks.get(deviceId);
+    if (!existing || cloudRec.verifiedAt >= existing.verifiedAt || existing.expiresAt <= now) {
+      deviceUnlocks.set(deviceId, {
+        expiresAt: cloudRec.expiresAt,
+        passId: cloudRec.passId,
+        verifiedAt: cloudRec.verifiedAt
+      });
+      saveStudyKeyStateToDisk();
+    }
+  }
+}
+
+async function resolveDeviceUnlockPass(
+  req: express.Request
+): Promise<{ unlocked: boolean; expiresAt: number; deviceId: string; passToken: string }> {
+  const now = Date.now();
+  const headerPass =
+    typeof req.headers['x-study-pass'] === 'string' ? req.headers['x-study-pass'].trim() : '';
+  const cookiePass = String(parseRequestCookies(req)[STUDY_KEY_COOKIE_NAME] || '').trim();
+  const headerDeviceRaw = req.headers['x-device-id'];
+  const headerDevice = headerDeviceRaw ? normalizeStudyKeySubjectId(headerDeviceRaw) : '';
+
+  const candidates = [headerPass, cookiePass].filter(Boolean);
+  for (const rawToken of candidates) {
+    const parsed = parseAndVerifyDeviceStudyPassToken(rawToken);
+    if (!parsed) continue;
+    if (headerDevice && headerDevice !== parsed.deviceId) {
+      continue;
+    }
+
+    let serverRec = deviceUnlocks.get(parsed.deviceId);
+    if (!serverRec || serverRec.expiresAt <= now) {
+      await hydrateCloudDeviceStudyKey(parsed.deviceId);
+      serverRec = deviceUnlocks.get(parsed.deviceId);
+    }
+
+    if (!serverRec || serverRec.expiresAt <= now) {
+      if (serverRec && serverRec.expiresAt <= now) {
+        deviceUnlocks.delete(parsed.deviceId);
+        saveStudyKeyStateToDisk();
+      }
+      continue;
+    }
+
+    if (serverRec.passId !== parsed.passId) {
+      continue;
+    }
+
+    const effectiveExp = Math.min(parsed.expiresAt, serverRec.expiresAt);
+    if (effectiveExp > now) {
+      return {
+        unlocked: true,
+        expiresAt: effectiveExp,
+        deviceId: parsed.deviceId,
+        passToken: rawToken
+      };
+    }
+  }
+
+  return { unlocked: false, expiresAt: 0, deviceId: headerDevice, passToken: '' };
+}
+
+async function resolveDeviceUnlockExpiry(req: express.Request): Promise<number> {
+  const info = await resolveDeviceUnlockPass(req);
+  return info.unlocked ? info.expiresAt : 0;
 }
 
 function verifyMutationOrigin(req: express.Request): boolean {
@@ -1917,8 +2159,25 @@ function sanitizeValidMediaUrl(rawVal: unknown): string | undefined {
   return safe;
 }
 
+function registerPdfRef(rawUrl: unknown): string | undefined {
+  const parsed = validateSafeProxyUrl(rawUrl);
+  if (!parsed) return undefined;
+  const ref = `pdf_${crypto.createHash('sha256').update(parsed.href).digest('hex').slice(0, 24)}`;
+  pdfRefMap.set(ref, parsed.href);
+  return ref;
+}
+
+function registerVideoAssetRef(rawUrl: unknown): string | undefined {
+  const parsed = validateSafeProxyUrl(rawUrl);
+  if (!parsed) return undefined;
+  const ref = `vid_${crypto.createHash('sha256').update(parsed.href).digest('hex').slice(0, 24)}`;
+  videoAssetRefMap.set(ref, parsed.href);
+  return ref;
+}
+
 function registerEncryptedPdfMeta(url: string | undefined, versionRaw: unknown, keyRaw: unknown): void {
   if (!url) return;
+  registerPdfRef(url);
   const ver = String(versionRaw || '').trim();
   const rawKey = String(keyRaw || '').trim();
   const decKey = rawKey ? decryptAppxField(rawKey) || rawKey : '';
@@ -4866,9 +5125,91 @@ function attachStreamHintsToTree(
       children,
       videos,
       pdfs,
-      total_items: children.length + videos.length + pdfs.length
+      total_items: children.length + videos.length + pdfs.length,
+      total_videos: Math.max(Number(node.total_videos || 0), videos.length),
+      videos_has_more: Boolean(node.videos_has_more)
     };
   });
+}
+
+function paginateTreeVideos(nodes: any[], videoLimit: number): any[] {
+  if (!Array.isArray(nodes) || videoLimit <= 0) return nodes || [];
+  return nodes.map((node) => {
+    if (!node || typeof node !== 'object') return node;
+    const allVideos = Array.isArray(node.videos) ? node.videos : [];
+    const totalVideos = Math.max(Number(node.total_videos || 0), allVideos.length);
+    const slicedVideos = allVideos.slice(0, videoLimit);
+    const children = Array.isArray(node.children) ? paginateTreeVideos(node.children, videoLimit) : [];
+    return {
+      ...node,
+      children,
+      videos: slicedVideos,
+      total_videos: totalVideos,
+      videos_has_more: allVideos.length > slicedVideos.length
+    };
+  });
+}
+
+function computeDeltaVideosList<T extends { asset?: string; id?: string }>(
+  serverItems: T[],
+  options: {
+    knownKeys?: string[];
+    prevTotal?: number;
+    headKey?: string;
+    fullyLoaded?: boolean;
+    limit?: number;
+  },
+  getKey: (item: T) => string
+): { newItems: T[]; hasMoreNew: boolean; total: number } {
+  const knownSet = new Set((options.knownKeys || []).map((k) => String(k || '').trim()).filter(Boolean));
+  const limit = Math.min(100, Math.max(1, Number(options.limit) || 20));
+  const total = serverItems.length;
+
+  if (options.fullyLoaded || knownSet.size === 0) {
+    const fresh = serverItems.filter((item) => {
+      const k = getKey(item);
+      return k && !knownSet.has(k);
+    });
+    return {
+      newItems: fresh.slice(0, limit),
+      hasMoreNew: fresh.length > limit,
+      total
+    };
+  }
+
+  const collected: T[] = [];
+  const addedKeys = new Set<string>();
+  const pushIfNew = (item: T) => {
+    const k = getKey(item);
+    if (!k || knownSet.has(k) || addedKeys.has(k)) return;
+    addedKeys.add(k);
+    collected.push(item);
+  };
+
+  // Detect newly prepended lectures before the previously known head item
+  const headKey = String(options.headKey || '').trim();
+  if (headKey) {
+    const headIdx = serverItems.findIndex((it) => getKey(it) === headKey);
+    if (headIdx > 0) {
+      for (let i = 0; i < headIdx; i++) {
+        pushIfNew(serverItems[i]);
+      }
+    }
+  }
+
+  // Detect newly appended lectures beyond the previous server total count
+  const prevTotal = typeof options.prevTotal === 'number' && options.prevTotal >= 0 ? options.prevTotal : -1;
+  if (prevTotal >= 0 && total > prevTotal) {
+    for (let i = prevTotal; i < total; i++) {
+      pushIfNew(serverItems[i]);
+    }
+  }
+
+  return {
+    newItems: collected.slice(0, limit),
+    hasMoreNew: collected.length > limit,
+    total
+  };
 }
 
 function findTreeNodeById(nodes: any[], targetId: string): any | null {
@@ -5657,9 +5998,14 @@ async function resolveVideoStream(
   const cleanAsset = assetId.trim();
   const cleanTitle = title.trim() || 'L2R STUDY Lecture';
 
-  // 1. Direct URL or raw YouTube ID
-  if (/^https?:\/\//i.test(cleanAsset) || /^[a-zA-Z0-9_-]{11}$/.test(cleanAsset)) {
-    const classified = classifyPlayableUrl(cleanAsset);
+  // 1. Direct URL, opaque vid_ ref, or raw YouTube ID
+  const mappedDirectUrl = cleanAsset.startsWith('vid_') ? videoAssetRefMap.get(cleanAsset) : undefined;
+  if (cleanAsset.startsWith('vid_') && !mappedDirectUrl) {
+    hydrateRefsFromStoredState();
+  }
+  const directSource = mappedDirectUrl || (cleanAsset.startsWith('vid_') ? videoAssetRefMap.get(cleanAsset) : undefined) || cleanAsset;
+  if (/^https?:\/\//i.test(directSource) || /^[a-zA-Z0-9_-]{11}$/.test(directSource)) {
+    const classified = classifyPlayableUrl(directSource);
     if (classified) {
       const playback = buildClientPlaybackUrls([classified]);
       return {
@@ -6651,6 +6997,275 @@ app.post('/api/auth/logout', async (req, res) => {
   return res.json({ success: true });
 });
 
+// 4c. Study Key Status (server-authoritative 24-hour per-device unlock check)
+app.get('/api/study-key/status', async (req, res) => {
+  const now = Date.now();
+  const passInfo = await resolveDeviceUnlockPass(req);
+  if (!passInfo.unlocked || passInfo.expiresAt <= now) {
+    if (parseRequestCookies(req)[STUDY_KEY_COOKIE_NAME]) {
+      clearStudyKeyPassCookie(req, res);
+    }
+    return res.json({
+      unlocked: false,
+      expiresAt: null,
+      remainingMs: 0,
+      verifyUrl: STUDY_KEY_VERIFY_URL,
+      durationMs: STUDY_KEY_DURATION_MS
+    });
+  }
+  return res.json({
+    unlocked: true,
+    expiresAt: passInfo.expiresAt,
+    remainingMs: Math.max(0, passInfo.expiresAt - now),
+    deviceId: passInfo.deviceId,
+    passToken: passInfo.passToken,
+    verifyUrl: STUDY_KEY_VERIFY_URL,
+    durationMs: STUDY_KEY_DURATION_MS
+  });
+});
+
+// 4d. Verify Study Key (valid key unlocks the entire app on THIS device only for 24 hours)
+app.post('/api/study-key/verify', async (req, res) => {
+  if (!verifyMutationOrigin(req)) {
+    return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
+  }
+
+  const candidateKey = String(req.body?.key || '').trim();
+  if (!candidateKey) {
+    return res.status(400).json({
+      success: false,
+      error: 'Please enter a verification key to unlock the app on this device.'
+    });
+  }
+
+  if (!isValidStudyKey(candidateKey)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Invalid verification key. Click "Get Verification Key" below, copy a valid key, and try again.'
+    });
+  }
+
+  const requestedDeviceId =
+    normalizeStudyKeySubjectId(req.body?.deviceId) ||
+    normalizeStudyKeySubjectId(req.headers['x-device-id']) ||
+    `web_dev_${crypto.randomBytes(8).toString('hex')}`;
+
+  const issued = await issueDeviceStudyPass(requestedDeviceId);
+  setStudyKeyPassCookie(req, res, issued.passToken, issued.expiresAt);
+
+  return res.json({
+    success: true,
+    verified: true,
+    unlocked: true,
+    deviceId: issued.deviceId,
+    expiresAt: issued.expiresAt,
+    remainingMs: STUDY_KEY_DURATION_MS,
+    passToken: issued.passToken
+  });
+});
+
+function sanitizePdfEntryForClient(pdf: any): any {
+  if (!pdf || typeof pdf !== 'object') return pdf;
+  const rawUrl = sanitizeHttpUrl(pdf.link || pdf.url);
+  const existingRef = typeof pdf.pdfRef === 'string' && pdf.pdfRef.startsWith('pdf_') ? pdf.pdfRef : undefined;
+  const pdfRef = rawUrl ? registerPdfRef(rawUrl) : existingRef;
+  const copy = { ...pdf };
+  delete copy.link;
+  delete copy.url;
+  return {
+    ...copy,
+    hasPdf: Boolean(pdfRef || copy.hasPdf),
+    ...(pdfRef ? { pdfRef } : {})
+  };
+}
+
+function sanitizeVideoEntryForClient(v: any): any {
+  if (!v || typeof v !== 'object') return v;
+  const copy: any = { ...v };
+  const rawPdf = sanitizeHttpUrl(copy.pdfLink);
+  const existingRef = typeof copy.pdfRef === 'string' && copy.pdfRef.startsWith('pdf_') ? copy.pdfRef : undefined;
+  const pdfRef = rawPdf ? registerPdfRef(rawPdf) : existingRef;
+  delete copy.pdfLink;
+  delete copy.streamUrl;
+  delete copy.stream_url;
+  delete copy.streamType;
+  delete copy.stream_type;
+  delete copy.fallbackUrls;
+  delete copy.fallback_urls;
+  delete copy.videoUrl;
+  delete copy.video_url;
+  delete copy.embedUrl;
+  delete copy.embed_url;
+
+  const rawAsset = String(copy.asset || '').trim();
+  if (/^https?:\/\//i.test(rawAsset)) {
+    const vidRef = registerVideoAssetRef(rawAsset);
+    if (vidRef) copy.asset = vidRef;
+  }
+  const rawId = String(copy.id || '').trim();
+  if (/^https?:\/\//i.test(rawId)) {
+    const vidRef = registerVideoAssetRef(rawId);
+    if (vidRef) copy.id = vidRef;
+  }
+
+  return {
+    ...copy,
+    ...(pdfRef ? { hasPdf: true, pdfRef } : copy.hasPdf ? { hasPdf: true } : {})
+  };
+}
+
+function sanitizeTreeNodesForClient(nodes: any[]): any[] {
+  if (!Array.isArray(nodes)) return [];
+  return nodes.map((node) => {
+    if (!node || typeof node !== 'object') return node;
+    return {
+      ...node,
+      children: Array.isArray(node.children) ? sanitizeTreeNodesForClient(node.children) : [],
+      videos: Array.isArray(node.videos) ? node.videos.map(sanitizeVideoEntryForClient) : [],
+      pdfs: Array.isArray(node.pdfs) ? node.pdfs.map(sanitizePdfEntryForClient) : []
+    };
+  });
+}
+
+function sanitizeDailyEntryForClient(item: any): any {
+  if (!item || typeof item !== 'object') return item;
+  const rawPdf = sanitizeHttpUrl(item.pdfLink || item.link || item.url);
+  const existingRef = typeof item.pdfRef === 'string' && item.pdfRef.startsWith('pdf_') ? item.pdfRef : undefined;
+  const pdfRef = rawPdf ? registerPdfRef(rawPdf) : existingRef;
+  const copy: any = { ...item };
+  delete copy.pdfLink;
+  delete copy.link;
+  delete copy.url;
+  return {
+    ...copy,
+    hasPdf: Boolean(pdfRef || copy.hasPdf),
+    ...(pdfRef ? { pdfRef } : {})
+  };
+}
+
+function sanitizeMediaPayloadForClient(payload: any): any {
+  if (!payload || typeof payload !== 'object') return payload;
+  const out: any = { ...payload };
+
+  if (Array.isArray(out.tree)) {
+    out.tree = sanitizeTreeNodesForClient(out.tree);
+  }
+  if (out.folder && typeof out.folder === 'object') {
+    out.folder = sanitizeTreeNodesForClient([out.folder])[0];
+  }
+  if (Array.isArray(out.children)) {
+    out.children = sanitizeTreeNodesForClient(out.children);
+  }
+  if (Array.isArray(out.videos)) {
+    out.videos = out.videos.map(sanitizeVideoEntryForClient);
+  }
+  if (Array.isArray(out.newVideos)) {
+    out.newVideos = out.newVideos.map(sanitizeVideoEntryForClient);
+  }
+  if (Array.isArray(out.pdfs)) {
+    out.pdfs = out.pdfs.map(sanitizePdfEntryForClient);
+  }
+  if (Array.isArray(out.newPdfs)) {
+    out.newPdfs = out.newPdfs.map(sanitizePdfEntryForClient);
+  }
+  if (Array.isArray(out.newChildren)) {
+    out.newChildren = sanitizeTreeNodesForClient(out.newChildren);
+  }
+  if (out.folderDeltas && typeof out.folderDeltas === 'object') {
+    const cleanDeltas: Record<string, any> = {};
+    for (const [fid, fd] of Object.entries(out.folderDeltas as Record<string, any>)) {
+      if (!fd || typeof fd !== 'object') continue;
+      cleanDeltas[fid] = {
+        ...fd,
+        newVideos: Array.isArray(fd.newVideos) ? fd.newVideos.map(sanitizeVideoEntryForClient) : [],
+        newPdfs: Array.isArray(fd.newPdfs) ? fd.newPdfs.map(sanitizePdfEntryForClient) : []
+      };
+    }
+    out.folderDeltas = cleanDeltas;
+  }
+  if (out.newFolderAdditions && typeof out.newFolderAdditions === 'object') {
+    const cleanAdd: Record<string, any[]> = {};
+    for (const [bucket, arr] of Object.entries(out.newFolderAdditions as Record<string, any[]>)) {
+      cleanAdd[bucket] = Array.isArray(arr) ? sanitizeTreeNodesForClient(arr) : [];
+    }
+    out.newFolderAdditions = cleanAdd;
+  }
+  if (Array.isArray(out.liveClasses)) {
+    out.liveClasses = out.liveClasses.map(sanitizeVideoEntryForClient);
+  }
+  if (Array.isArray(out.newLiveClasses)) {
+    out.newLiveClasses = out.newLiveClasses.map(sanitizeVideoEntryForClient);
+  }
+  if (Array.isArray(out.classes)) {
+    out.classes = out.classes.map(sanitizeVideoEntryForClient);
+  }
+  if (Array.isArray(out.newClasses)) {
+    out.newClasses = out.newClasses.map(sanitizeVideoEntryForClient);
+  }
+  if (Array.isArray(out.currentAffairs)) {
+    out.currentAffairs = out.currentAffairs.map(sanitizeDailyEntryForClient);
+  }
+  if (Array.isArray(out.magazines)) {
+    out.magazines = out.magazines.map(sanitizeDailyEntryForClient);
+  }
+  if (Array.isArray(out.notices)) {
+    out.notices = out.notices.map(sanitizeDailyEntryForClient);
+  }
+  return out;
+}
+
+function hydrateRefsFromStoredState(): void {
+  const walkTree = (nodes: any[]) => {
+    for (const node of nodes || []) {
+      if (!node || typeof node !== 'object') continue;
+      for (const v of node.videos || []) {
+        if (v?.pdfLink) registerPdfRef(v.pdfLink);
+        if (typeof v?.asset === 'string' && /^https?:\/\//i.test(v.asset)) {
+          registerVideoAssetRef(v.asset);
+        }
+      }
+      for (const p of node.pdfs || []) {
+        if (p?.link || p?.url) registerPdfRef(p.link || p.url);
+      }
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        walkTree(node.children);
+      }
+    }
+  };
+
+  for (const batch of Object.values(syncedDb.batches)) {
+    walkTree(batch.tree || []);
+    for (const vs of Object.values(batch.videoStreams || {})) {
+      if (vs?.pdfLink) registerPdfRef(vs.pdfLink);
+    }
+  }
+  for (const c of courseDetailCache.values()) {
+    walkTree(c.data?.tree || []);
+  }
+  for (const f of folderDetailCache.values()) {
+    walkTree(f.data?.children || []);
+    for (const v of f.data?.videos || []) {
+      if (v?.pdfLink) registerPdfRef(v.pdfLink);
+    }
+    for (const p of f.data?.pdfs || []) {
+      if (p?.link || p?.url) registerPdfRef(p.link || p.url);
+    }
+  }
+  if (liveClassesCache.value?.data?.classes) {
+    for (const lc of liveClassesCache.value.data.classes) {
+      if (lc?.pdfLink) registerPdfRef(lc.pdfLink);
+    }
+  }
+  if (dailyUpdatesCache.value?.data) {
+    for (const ca of dailyUpdatesCache.value.data.currentAffairs || []) {
+      if (ca?.pdfLink) registerPdfRef(ca.pdfLink);
+    }
+    for (const mag of dailyUpdatesCache.value.data.magazines || []) {
+      if (mag?.pdfLink) registerPdfRef(mag.pdfLink);
+    }
+  }
+}
+
 // 5. Sync logged-in user's batches (enrolled via Parmar API if upstream token is present, plus unlocked/stored batches)
 app.post('/api/sync-batches', async (req, res) => {
   if (!verifyMutationOrigin(req)) {
@@ -6747,7 +7362,7 @@ app.get('/api/courses', async (req, res) => {
   }
 });
 
-// 7. Get specific Parmar Academy course details & curriculum (serves synced data universally to all users)
+// 7. Get specific Parmar Academy course details & curriculum (20-by-20 paginated per folder; zero raw video/PDF URLs)
 app.get('/api/course/:id', async (req, res) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
@@ -6757,14 +7372,151 @@ app.get('/api/course/:id', async (req, res) => {
   try {
     const { token, userId } = await resolveAuthContext(req);
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const showAll = req.query.all === '1' || req.query.all === 'true';
+    const videoLimit = showAll
+      ? 0
+      : Math.min(100, Math.max(1, Number(req.query.videoLimit || req.query.limit || 20) || 20));
     const result = await handleCourseDetail(req.params.id, token, userId, forceRefresh);
-    return res.status(result.statusCode).json(result.data);
+    if (result.statusCode !== 200 || !result.data) {
+      return res.status(result.statusCode).json(result.data);
+    }
+    const tree = videoLimit > 0 ? paginateTreeVideos(result.data.tree || [], videoLimit) : result.data.tree;
+    return res.status(200).json(
+      sanitizeMediaPayloadForClient({
+        ...result.data,
+        tree,
+        server_updated_at: Date.now()
+      })
+    );
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to load course details' });
   }
 });
 
-// 7b. Dynamically fetch any folder's subfolders, lectures, PDFs & video stream URLs using active session
+// 7a. Delta-only sync for a course already stored in IndexedDB (returns ONLY new folders/videos/PDFs; zero raw URLs)
+app.post('/api/course/:id/delta', async (req, res) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
+  if (!guard.ok) {
+    return res.status(guard.status).json({ error: guard.reason || 'Proxy access blocked' });
+  }
+  try {
+    const { token, userId } = await resolveAuthContext(req);
+    const result = await handleCourseDetail(req.params.id, token, userId, false);
+    if (result.statusCode !== 200 || !result.data) {
+      return res.status(result.statusCode).json(result.data);
+    }
+
+    const knownAssetSet = new Set<string>(
+      Array.isArray(req.body?.knownAssets)
+        ? req.body.knownAssets.map((a: unknown) => String(a || '').trim()).filter(Boolean)
+        : []
+    );
+    const knownFolderSet = new Set<string>(
+      Array.isArray(req.body?.knownFolderIds)
+        ? req.body.knownFolderIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+        : []
+    );
+    const folderMetaMap: Record<
+      string,
+      { knownAssets?: string[]; prevTotal?: number; headAsset?: string; fullyLoaded?: boolean; knownPdfTitles?: string[] }
+    > = req.body?.folderMeta && typeof req.body.folderMeta === 'object' ? req.body.folderMeta : {};
+    const limit = Math.min(100, Math.max(1, Number(req.body?.limit) || 20));
+
+    const folderDeltas: Record<
+      string,
+      { newVideos: any[]; newPdfs: any[]; totalVideos: number; hasMoreNew: boolean }
+    > = {};
+    const newFolderAdditions: Record<string, any[]> = {};
+    let hasUpdates = false;
+
+    const walkTreeDelta = (nodes: any[], parentId: string | null) => {
+      for (const node of nodes || []) {
+        if (!node || typeof node !== 'object') continue;
+        const fid = String(node.id || '').trim();
+        if (!fid) continue;
+
+        if (knownFolderSet.size > 0 && !knownFolderSet.has(fid)) {
+          hasUpdates = true;
+          const bucketKey = parentId || '__root__';
+          if (!newFolderAdditions[bucketKey]) newFolderAdditions[bucketKey] = [];
+          newFolderAdditions[bucketKey].push(paginateTreeVideos([node], limit)[0]);
+          continue;
+        }
+
+        const fMeta = folderMetaMap[fid];
+        const serverVideos = Array.isArray(node.videos) ? node.videos : [];
+        const deltaRes = computeDeltaVideosList(
+          serverVideos,
+          {
+            knownKeys: fMeta?.knownAssets || Array.from(knownAssetSet),
+            prevTotal: fMeta?.prevTotal,
+            headKey: fMeta?.headAsset,
+            fullyLoaded: fMeta ? Boolean(fMeta.fullyLoaded) : true,
+            limit
+          },
+          (v) => String(v?.asset || '').trim()
+        );
+
+        const knownPdfs = new Set<string>(
+          (fMeta?.knownPdfTitles || []).map((t) => String(t || '').trim()).filter(Boolean)
+        );
+        const serverPdfs = Array.isArray(node.pdfs) ? node.pdfs : [];
+        const newPdfs =
+          fMeta && Array.isArray(fMeta.knownPdfTitles)
+            ? serverPdfs.filter((p: any) => {
+                const rawUrl = sanitizeHttpUrl(p?.link || p?.url);
+                const ref = rawUrl ? registerPdfRef(rawUrl) : p?.pdfRef;
+                const key = String(ref || p?.title || '').trim();
+                const legacyKey = String(rawUrl || p?.title || '').trim();
+                return !knownPdfs.has(key) && !knownPdfs.has(legacyKey);
+              })
+            : [];
+
+        if (deltaRes.newItems.length > 0 || newPdfs.length > 0) {
+          hasUpdates = true;
+          folderDeltas[fid] = {
+            newVideos: deltaRes.newItems,
+            newPdfs,
+            totalVideos: deltaRes.total,
+            hasMoreNew: deltaRes.hasMoreNew
+          };
+        }
+
+        if (Array.isArray(node.children) && node.children.length > 0) {
+          walkTreeDelta(node.children, fid);
+        }
+      }
+    };
+
+    walkTreeDelta(result.data.tree || [], null);
+
+    const serverLive = Array.isArray(result.data.liveClasses) ? result.data.liveClasses : [];
+    const newLiveClasses = serverLive
+      .filter((lc: any) => {
+        const asset = String(lc?.asset || lc?.id || '').trim();
+        return asset && !knownAssetSet.has(asset);
+      })
+      .slice(0, limit);
+    if (newLiveClasses.length > 0) hasUpdates = true;
+
+    return res.json(
+      sanitizeMediaPayloadForClient({
+        status: 'success',
+        hasUpdates,
+        course: result.data.course,
+        folderDeltas,
+        newFolderAdditions,
+        newLiveClasses,
+        server_updated_at: Date.now()
+      })
+    );
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to check batch updates' });
+  }
+});
+
+// 7b. Dynamically fetch any folder's subfolders, PDFs & 20-by-20 paginated lectures (zero raw URLs)
 app.get('/api/course/:id/folder/:folderId', async (req, res) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
@@ -6775,13 +7527,121 @@ app.get('/api/course/:id/folder/:folderId', async (req, res) => {
     const { token, userId } = await resolveAuthContext(req);
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const result = await handleFolderContents(req.params.id, req.params.folderId, token, userId, forceRefresh);
-    return res.status(result.statusCode).json(result.data);
+    if (result.statusCode !== 200 || !result.data) {
+      return res.status(result.statusCode).json(result.data);
+    }
+
+    const allVideos = Array.isArray(result.data.videos) ? result.data.videos : [];
+    const showAll = req.query.all === '1' || req.query.all === 'true';
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const limit = showAll ? allVideos.length : Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+    const pagedVideos = showAll ? allVideos : allVideos.slice(offset, offset + limit);
+    const hasMore = !showAll && offset + pagedVideos.length < allVideos.length;
+    const pagedChildren =
+      !showAll && Array.isArray(result.data.children)
+        ? paginateTreeVideos(result.data.children, 20)
+        : result.data.children || [];
+
+    return res.status(200).json(
+      sanitizeMediaPayloadForClient({
+        ...result.data,
+        folder: {
+          ...(result.data.folder || {}),
+          children: pagedChildren,
+          videos: pagedVideos,
+          total_videos: allVideos.length,
+          videos_has_more: hasMore
+        },
+        children: pagedChildren,
+        videos: pagedVideos,
+        totalVideos: allVideos.length,
+        offset,
+        limit,
+        hasMore,
+        serverUpdatedAt: Date.now()
+      })
+    );
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to load folder contents' });
   }
 });
 
-// 8. Resolve playable stream URL for a lecture asset
+// 7c. Delta-only sync for an already cached folder (returns ONLY newly added videos/PDFs/subfolders; zero raw URLs)
+app.post('/api/course/:id/folder/:folderId/delta', async (req, res) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
+  if (!guard.ok) {
+    return res.status(guard.status).json({ error: guard.reason || 'Proxy access blocked' });
+  }
+  try {
+    const { token, userId } = await resolveAuthContext(req);
+    const result = await handleFolderContents(req.params.id, req.params.folderId, token, userId, false);
+    if (result.statusCode !== 200 || !result.data) {
+      return res.status(result.statusCode).json(result.data);
+    }
+
+    const serverVideos = Array.isArray(result.data.videos) ? result.data.videos : [];
+    const deltaRes = computeDeltaVideosList(
+      serverVideos,
+      {
+        knownKeys: Array.isArray(req.body?.knownAssets) ? req.body.knownAssets : [],
+        prevTotal: typeof req.body?.prevTotal === 'number' ? req.body.prevTotal : undefined,
+        headKey: typeof req.body?.headAsset === 'string' ? req.body.headAsset : undefined,
+        fullyLoaded: Boolean(req.body?.fullyLoaded),
+        limit: Number(req.body?.limit) || 20
+      },
+      (v) => String(v?.asset || '').trim()
+    );
+
+    const knownPdfKeys = new Set<string>(
+      Array.isArray(req.body?.knownPdfKeys)
+        ? req.body.knownPdfKeys.map((k: unknown) => String(k || '').trim()).filter(Boolean)
+        : []
+    );
+    const serverPdfs = Array.isArray(result.data.pdfs) ? result.data.pdfs : [];
+    const newPdfs = Array.isArray(req.body?.knownPdfKeys)
+      ? serverPdfs.filter((p: any) => {
+          const rawUrl = sanitizeHttpUrl(p?.link || p?.url);
+          const ref = rawUrl ? registerPdfRef(rawUrl) : p?.pdfRef;
+          const key = String(ref || p?.title || '').trim();
+          const legacyKey = String(rawUrl || p?.title || '').trim();
+          return !knownPdfKeys.has(key) && !knownPdfKeys.has(legacyKey);
+        })
+      : [];
+
+    const knownChildIds = new Set<string>(
+      Array.isArray(req.body?.knownChildIds)
+        ? req.body.knownChildIds.map((id: unknown) => String(id || '').trim()).filter(Boolean)
+        : []
+    );
+    const serverChildren = Array.isArray(result.data.children) ? result.data.children : [];
+    const newChildren = Array.isArray(req.body?.knownChildIds)
+      ? paginateTreeVideos(
+          serverChildren.filter((c: any) => !knownChildIds.has(String(c?.id || '').trim())),
+          20
+        )
+      : [];
+
+    const hasUpdates = deltaRes.newItems.length > 0 || newPdfs.length > 0 || newChildren.length > 0;
+
+    return res.json(
+      sanitizeMediaPayloadForClient({
+        status: 'success',
+        hasUpdates,
+        newVideos: deltaRes.newItems,
+        newPdfs,
+        newChildren,
+        totalVideos: deltaRes.total,
+        hasMoreNew: deltaRes.hasMoreNew,
+        serverUpdatedAt: Date.now()
+      })
+    );
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to check folder updates' });
+  }
+});
+
+// 8. Resolve playable stream URL for a lecture asset (strictly gated by 24h device verification)
 app.get('/api/video', async (req, res) => {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Cache-Control', 'private, no-store, no-cache');
@@ -6790,6 +7650,15 @@ app.get('/api/video', async (req, res) => {
   const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
   if (!guard.ok) {
     return res.status(guard.status).json({ status: 'error', error: guard.reason || 'Proxy blocked' });
+  }
+
+  const deviceUnlockExp = await resolveDeviceUnlockExpiry(req);
+  if (deviceUnlockExp <= Date.now()) {
+    return res.status(403).json({
+      status: 'error',
+      requiresKeyVerification: true,
+      error: 'Key verification required! Please verify a 24-hour Study Key on this device.'
+    });
   }
 
   const assetId = String(req.query.asset || '').trim();
@@ -6804,128 +7673,324 @@ app.get('/api/video', async (req, res) => {
   return res.status(resolved.statusCode).json(resolved.payload);
 });
 
-// 8b. Live & Upcoming Classes across Parmar Academy batches
+// 8a. Resolve sealed PDF URL from opaque pdfRef (strictly gated by 24h device verification)
+app.get('/api/pdf/resolve', async (req, res) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Cache-Control', 'private, no-store, no-cache');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+
+  const guard = verifyAntiProxyRequest(req, { requireClientHost: true });
+  if (!guard.ok) {
+    return res.status(guard.status).json({ status: 'error', error: guard.reason || 'Proxy blocked' });
+  }
+
+  const deviceUnlockExp = await resolveDeviceUnlockExpiry(req);
+  if (deviceUnlockExp <= Date.now()) {
+    return res.status(403).json({
+      status: 'error',
+      requiresKeyVerification: true,
+      error: 'Key verification required! Please verify a 24-hour Study Key on this device.'
+    });
+  }
+
+  const pdfRef = String(req.query.ref || '').trim();
+  if (!pdfRef || !/^pdf_[a-f0-9]{16,32}$/.test(pdfRef)) {
+    return res.status(400).json({ status: 'error', error: 'Invalid PDF reference' });
+  }
+
+  let rawUrl = pdfRefMap.get(pdfRef);
+  if (!rawUrl) {
+    hydrateRefsFromStoredState();
+    rawUrl = pdfRefMap.get(pdfRef);
+  }
+  if (!rawUrl) {
+    return res.status(404).json({ status: 'error', error: 'PDF reference not found or expired' });
+  }
+
+  const parsed = validateSafeProxyUrl(rawUrl);
+  if (!parsed) {
+    return res.status(400).json({ status: 'error', error: 'Invalid upstream PDF URL' });
+  }
+
+  if (parsed.hostname.toLowerCase().includes('drive.google.com')) {
+    return res.json({
+      status: 'success',
+      mode: 'iframe',
+      link: parsed.href
+    });
+  }
+
+  const sealedUrl = sealStreamProxyUrl(parsed.href, { ext: '.pdf' });
+  return res.json({
+    status: 'success',
+    mode: 'proxy',
+    link: sealedUrl
+  });
+});
+
+// 8b. Live & Upcoming Classes across Parmar Academy batches (zero raw video/PDF URLs)
 app.get('/api/live-classes', async (req, res) => {
   try {
     await hydrateSyncedDbFromCloud().catch(() => {});
     const { token, userId } = await resolveAuthContext(req);
+    let fullClasses: any[] = [];
+
     if (!token && liveClassesCache.value && Date.now() < liveClassesCache.value.expiresAt) {
-      return res.json(liveClassesCache.value.data);
-    }
+      fullClasses = Array.isArray(liveClassesCache.value.data?.classes)
+        ? liveClassesCache.value.data.classes
+        : [];
+    } else {
+      const requestHeaders = buildAppxAuthHeaders(token, userId);
+      const liveItems: any[] = [];
+      const seenAssets = new Set<string>();
 
-    const requestHeaders = buildAppxAuthHeaders(token, userId);
-    const liveItems: any[] = [];
-    const seenAssets = new Set<string>();
+      // Collect pre-identified live lectures from stored synced batches
+      for (const stored of Object.values(syncedDb.batches)) {
+        const cId = stored.course.id;
+        const cName = stored.course.name;
+        const thumb = stored.course.thumbnail || PARMAR_FALLBACK_THUMB;
 
-    // Collect pre-identified live lectures from stored synced batches
-    for (const stored of Object.values(syncedDb.batches)) {
-      const cId = stored.course.id;
-      const cName = stored.course.name;
-      const thumb = stored.course.thumbnail || PARMAR_FALLBACK_THUMB;
-
-      const walkLive = (nodes: any[], pathNames: string[] = []) => {
-        for (const node of nodes || []) {
-          const nextPath = [...pathNames, node.name].filter(Boolean);
-          for (const v of node.videos || []) {
-            if (v?.isLive || /\blive\b|लाइव/i.test(v?.title || '')) {
-              const assetKey = String(v.asset || '').trim();
-              if (!assetKey || seenAssets.has(assetKey)) continue;
-              seenAssets.add(assetKey);
-              liveItems.push({
-                id: assetKey,
-                title: v.title,
-                courseId: cId,
-                courseName: cName,
-                chapterName: nextPath.join(' › ') || cName,
-                thumbnail: thumb,
-                asset: assetKey,
-                status: 'recorded'
-              });
+        const walkLive = (nodes: any[], pathNames: string[] = []) => {
+          for (const node of nodes || []) {
+            const nextPath = [...pathNames, node.name].filter(Boolean);
+            for (const v of node.videos || []) {
+              if (v?.isLive || /\blive\b|लाइव/i.test(v?.title || '')) {
+                const assetKey = String(v.asset || '').trim();
+                if (!assetKey || seenAssets.has(assetKey)) continue;
+                seenAssets.add(assetKey);
+                liveItems.push({
+                  id: assetKey,
+                  title: v.title,
+                  courseId: cId,
+                  courseName: cName,
+                  chapterName: nextPath.join(' › ') || cName,
+                  thumbnail: thumb,
+                  asset: assetKey,
+                  ...(v.pdfLink ? { pdfLink: v.pdfLink } : {}),
+                  status: 'recorded'
+                });
+              }
             }
-          }
-          if (Array.isArray(node.children) && node.children.length > 0) {
-            walkLive(node.children, nextPath);
-          }
-        }
-      };
-      walkLive(stored.tree || []);
-    }
-
-    // Query live status & previous live classes across top synced batches when live endpoints respond
-    const batchTargets = Object.values(syncedDb.batches)
-      .slice(0, 6)
-      .map((b) => b.course);
-
-    await Promise.all(
-      batchTargets.map(async (course) => {
-        const sup = await fetchCourseLiveAndPreviousVideos(course.id, requestHeaders).catch(() => ({
-          liveItems: [],
-          prevLiveItems: []
-        }));
-
-        const processItems = (arr: any[], statusKind: 'live' | 'recorded') => {
-          for (const it of arr) {
-            const itemId = String(it?.id || '').trim();
-            if (!itemId) continue;
-            const ytFlag = Number(it?.ytFlag || it?.ytFlagWeb || 0);
-            const assetKey = `parmar:${course.id}:${itemId}:${it?.subject || '0'}:${it?.topic || '0'}:${ytFlag}`;
-            const candidates = extractCandidatesFromAppxItem(it);
-            const cookieHeader = extractAppxCookieHeader(it);
-            if (candidates.length > 0) {
-              videoStreamCache.set(assetKey, {
-                title: String(it.Title || it.title || 'Live Class').trim(),
-                ytFlag,
-                candidates,
-                updatedAt: Date.now(),
-                ...(cookieHeader ? { cookieHeader } : {}),
-                expiresAt: Date.now() + 30 * 60 * 1000
-              });
+            if (Array.isArray(node.children) && node.children.length > 0) {
+              walkLive(node.children, nextPath);
             }
-            if (seenAssets.has(assetKey)) continue;
-            seenAssets.add(assetKey);
-
-            const pdfUrl = sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link);
-            registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
-
-            liveItems.unshift({
-              id: assetKey,
-              title: String(it?.Title || it?.title || 'Live Session').trim(),
-              courseId: course.id,
-              courseName: course.name,
-              chapterName: statusKind === 'live' ? 'Live Now' : 'Recent Live Class',
-              thumbnail: sanitizeHttpUrl(it?.thumbnail) || course.thumbnail || PARMAR_FALLBACK_THUMB,
-              asset: assetKey,
-              ...(pdfUrl ? { pdfLink: pdfUrl } : {}),
-              startTime: it?.date_and_time || it?.strtotime || undefined,
-              status: statusKind
-            });
           }
         };
+        walkLive(stored.tree || []);
+      }
 
-        processItems(sup.liveItems, 'live');
-        processItems(sup.prevLiveItems.slice(0, 8), 'recorded');
+      // Query live status & previous live classes across top synced batches when live endpoints respond
+      const batchTargets = Object.values(syncedDb.batches)
+        .slice(0, 6)
+        .map((b) => b.course);
+
+      await Promise.all(
+        batchTargets.map(async (course) => {
+          const sup = await fetchCourseLiveAndPreviousVideos(course.id, requestHeaders).catch(() => ({
+            liveItems: [],
+            prevLiveItems: []
+          }));
+
+          const processItems = (arr: any[], statusKind: 'live' | 'recorded') => {
+            for (const it of arr) {
+              const itemId = String(it?.id || '').trim();
+              if (!itemId) continue;
+              const ytFlag = Number(it?.ytFlag || it?.ytFlagWeb || 0);
+              const assetKey = `parmar:${course.id}:${itemId}:${it?.subject || '0'}:${it?.topic || '0'}:${ytFlag}`;
+              const candidates = extractCandidatesFromAppxItem(it);
+              const cookieHeader = extractAppxCookieHeader(it);
+              if (candidates.length > 0) {
+                videoStreamCache.set(assetKey, {
+                  title: String(it.Title || it.title || 'Live Class').trim(),
+                  ytFlag,
+                  candidates,
+                  updatedAt: Date.now(),
+                  ...(cookieHeader ? { cookieHeader } : {}),
+                  expiresAt: Date.now() + 30 * 60 * 1000
+                });
+              }
+              if (seenAssets.has(assetKey)) continue;
+              seenAssets.add(assetKey);
+
+              const pdfUrl = sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link);
+              registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
+
+              liveItems.unshift({
+                id: assetKey,
+                title: String(it?.Title || it?.title || 'Live Session').trim(),
+                courseId: course.id,
+                courseName: course.name,
+                chapterName: statusKind === 'live' ? 'Live Now' : 'Recent Live Class',
+                thumbnail: sanitizeHttpUrl(it?.thumbnail) || course.thumbnail || PARMAR_FALLBACK_THUMB,
+                asset: assetKey,
+                ...(pdfUrl ? { pdfLink: pdfUrl } : {}),
+                startTime: it?.date_and_time || it?.strtotime || undefined,
+                status: statusKind
+              });
+            }
+          };
+
+          processItems(sup.liveItems, 'live');
+          processItems(sup.prevLiveItems.slice(0, 8), 'recorded');
+        })
+      );
+
+      fullClasses = liveItems.slice(0, 120);
+      const basePayload = {
+        status: 'success',
+        total: fullClasses.length,
+        classes: fullClasses
+      };
+      if (!token) {
+        liveClassesCache.value = { data: basePayload, expiresAt: Date.now() + 3 * 60 * 1000 };
+      }
+    }
+
+    const showAll = req.query.all === '1' || req.query.all === 'true';
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const limit = showAll ? fullClasses.length : Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+    const pageClasses = showAll ? fullClasses : fullClasses.slice(offset, offset + limit);
+
+    return res.json(
+      sanitizeMediaPayloadForClient({
+        status: 'success',
+        total: fullClasses.length,
+        offset,
+        limit,
+        hasMore: !showAll && offset + pageClasses.length < fullClasses.length,
+        classes: pageClasses,
+        serverUpdatedAt: Date.now()
       })
     );
-
-    const payload = {
-      status: 'success',
-      total: liveItems.length,
-      classes: liveItems.slice(0, 60)
-    };
-    if (!token) {
-      liveClassesCache.value = { data: payload, expiresAt: Date.now() + 3 * 60 * 1000 };
-    }
-    return res.json(payload);
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to load live classes' });
   }
 });
 
-// 8c. Daily Updates (Current Affairs PDFs + Study Magazines & Bullet PDFs)
+// 8b-delta. Delta-only check for live classes already stored in IndexedDB (zero raw URLs)
+app.post('/api/live-classes/delta', async (req, res) => {
+  try {
+    await hydrateSyncedDbFromCloud().catch(() => {});
+    const { token, userId } = await resolveAuthContext(req);
+    const requestHeaders = buildAppxAuthHeaders(token, userId);
+
+    let fullClasses: any[] = [];
+    if (!token && liveClassesCache.value && Date.now() < liveClassesCache.value.expiresAt) {
+      fullClasses = Array.isArray(liveClassesCache.value.data?.classes)
+        ? liveClassesCache.value.data.classes
+        : [];
+    } else {
+      const liveItems: any[] = [];
+      const seenAssets = new Set<string>();
+      for (const stored of Object.values(syncedDb.batches)) {
+        const cId = stored.course.id;
+        const cName = stored.course.name;
+        const thumb = stored.course.thumbnail || PARMAR_FALLBACK_THUMB;
+        const walkLive = (nodes: any[], pathNames: string[] = []) => {
+          for (const node of nodes || []) {
+            const nextPath = [...pathNames, node.name].filter(Boolean);
+            for (const v of node.videos || []) {
+              if (v?.isLive || /\blive\b|लाइव/i.test(v?.title || '')) {
+                const assetKey = String(v.asset || '').trim();
+                if (!assetKey || seenAssets.has(assetKey)) continue;
+                seenAssets.add(assetKey);
+                liveItems.push({
+                  id: assetKey,
+                  title: v.title,
+                  courseId: cId,
+                  courseName: cName,
+                  chapterName: nextPath.join(' › ') || cName,
+                  thumbnail: thumb,
+                  asset: assetKey,
+                  ...(v.pdfLink ? { pdfLink: v.pdfLink } : {}),
+                  status: 'recorded'
+                });
+              }
+            }
+            if (Array.isArray(node.children) && node.children.length > 0) {
+              walkLive(node.children, nextPath);
+            }
+          }
+        };
+        walkLive(stored.tree || []);
+      }
+
+      const batchTargets = Object.values(syncedDb.batches).slice(0, 6).map((b) => b.course);
+      await Promise.all(
+        batchTargets.map(async (course) => {
+          const sup = await fetchCourseLiveAndPreviousVideos(course.id, requestHeaders).catch(() => ({
+            liveItems: [],
+            prevLiveItems: []
+          }));
+          const processItems = (arr: any[], statusKind: 'live' | 'recorded') => {
+            for (const it of arr) {
+              const itemId = String(it?.id || '').trim();
+              if (!itemId) continue;
+              const ytFlag = Number(it?.ytFlag || it?.ytFlagWeb || 0);
+              const assetKey = `parmar:${course.id}:${itemId}:${it?.subject || '0'}:${it?.topic || '0'}:${ytFlag}`;
+              if (seenAssets.has(assetKey)) continue;
+              seenAssets.add(assetKey);
+              const pdfUrl = sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link);
+              registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
+              liveItems.unshift({
+                id: assetKey,
+                title: String(it?.Title || it?.title || 'Live Session').trim(),
+                courseId: course.id,
+                courseName: course.name,
+                chapterName: statusKind === 'live' ? 'Live Now' : 'Recent Live Class',
+                thumbnail: sanitizeHttpUrl(it?.thumbnail) || course.thumbnail || PARMAR_FALLBACK_THUMB,
+                asset: assetKey,
+                ...(pdfUrl ? { pdfLink: pdfUrl } : {}),
+                startTime: it?.date_and_time || it?.strtotime || undefined,
+                status: statusKind
+              });
+            }
+          };
+          processItems(sup.liveItems, 'live');
+          processItems(sup.prevLiveItems.slice(0, 8), 'recorded');
+        })
+      );
+      fullClasses = liveItems.slice(0, 120);
+      if (!token) {
+        liveClassesCache.value = {
+          data: { status: 'success', total: fullClasses.length, classes: fullClasses },
+          expiresAt: Date.now() + 3 * 60 * 1000
+        };
+      }
+    }
+
+    const deltaRes = computeDeltaVideosList(
+      fullClasses,
+      {
+        knownKeys: Array.isArray(req.body?.knownIds) ? req.body.knownIds : [],
+        prevTotal: typeof req.body?.prevTotal === 'number' ? req.body.prevTotal : undefined,
+        headKey: typeof req.body?.headId === 'string' ? req.body.headId : undefined,
+        fullyLoaded: Boolean(req.body?.fullyLoaded),
+        limit: Number(req.body?.limit) || 20
+      },
+      (it) => String(it?.id || it?.asset || '').trim()
+    );
+
+    return res.json(
+      sanitizeMediaPayloadForClient({
+        status: 'success',
+        hasUpdates: deltaRes.newItems.length > 0,
+        newClasses: deltaRes.newItems,
+        total: deltaRes.total,
+        hasMoreNew: deltaRes.hasMoreNew,
+        serverUpdatedAt: Date.now()
+      })
+    );
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to check live class updates' });
+  }
+});
+
+// 8c. Daily Updates (Current Affairs PDFs + Study Magazines & Bullet PDFs; zero raw URLs)
 app.get('/api/daily-updates', async (_req, res) => {
   try {
     if (dailyUpdatesCache.value && Date.now() < dailyUpdatesCache.value.expiresAt) {
-      return res.json(dailyUpdatesCache.value.data);
+      return res.json(sanitizeMediaPayloadForClient(dailyUpdatesCache.value.data));
     }
 
     const [caItems, magazineItems] = await Promise.all([
@@ -6984,13 +8049,13 @@ app.get('/api/daily-updates', async (_req, res) => {
       notices: []
     };
     dailyUpdatesCache.value = { data: payload, expiresAt: Date.now() + 5 * 60 * 1000 };
-    return res.json(payload);
+    return res.json(sanitizeMediaPayloadForClient(payload));
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || 'Failed to load daily updates' });
   }
 });
 
-// 9. Same-origin HLS / MP4 / PDF proxy (sealed tokens + strict anti-proxy enforcement)
+// 9. Same-origin HLS / MP4 / PDF proxy (sealed tokens + strict 24h device verification + anti-proxy enforcement)
 async function handleStreamProxy(req: express.Request, res: express.Response) {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -7002,7 +8067,16 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
     return res.status(guard.status).json({ error: guard.reason || 'Proxy access blocked' });
   }
 
+  const deviceUnlockExp = await resolveDeviceUnlockExpiry(req);
+  if (deviceUnlockExp <= Date.now()) {
+    return res.status(403).json({
+      error: 'Key verification required! Please verify a 24-hour Study Key on this device.',
+      requiresKeyVerification: true
+    });
+  }
+
   const sealedToken = typeof req.query.pt === 'string' ? req.query.pt.trim() : '';
+  const pdfRefParam = typeof req.query.pdfRef === 'string' ? req.query.pdfRef.trim() : '';
   const reqUaHash = getClientUaHash(req);
   const allowedHosts = getAllowedAppHosts(req);
   const reqHost = getRequestExpectedHost(req);
@@ -7023,6 +8097,16 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
     }
     target = validateSafeProxyUrl(unsealed.url);
     sk = unsealed.sk || '';
+  } else if (pdfRefParam) {
+    if (!/^pdf_[a-f0-9]{16,32}$/.test(pdfRefParam)) {
+      return res.status(400).json({ error: 'Invalid PDF reference' });
+    }
+    let mappedPdfUrl = pdfRefMap.get(pdfRefParam);
+    if (!mappedPdfUrl) {
+      hydrateRefsFromStoredState();
+      mappedPdfUrl = pdfRefMap.get(pdfRefParam);
+    }
+    target = mappedPdfUrl ? validateSafeProxyUrl(mappedPdfUrl) : null;
   } else {
     target = validateSafeProxyUrl(req.query.url);
     sk = typeof req.query.sk === 'string' ? req.query.sk.trim() : '';
@@ -7044,7 +8128,9 @@ async function handleStreamProxy(req: express.Request, res: express.Response) {
   const isHead = req.method === 'HEAD';
   const pdfMeta = getEncryptedPdfMeta(target);
   const looksLikePdf =
-    target.pathname.toLowerCase().endsWith('.pdf') || Boolean(pdfMeta);
+    Boolean(pdfRefParam) ||
+    target.pathname.toLowerCase().endsWith('.pdf') ||
+    Boolean(pdfMeta);
 
   try {
     // Serve range or full response from short-lived decrypted PDF buffer when PDF decryption is required

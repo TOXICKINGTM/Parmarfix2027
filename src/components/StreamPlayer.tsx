@@ -7,6 +7,9 @@ interface StreamPlayerProps {
   fallbackUrls?: string[];
   streamType?: 'hls' | 'mp4' | 'youtube' | 'direct' | 'tpstreams';
   title: string;
+  deviceId?: string;
+  studyKeyPass?: string | null;
+  onRequiresKeyVerification?: () => void;
   onPlaybackError: (reason?: string) => void;
 }
 
@@ -114,6 +117,9 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
   fallbackUrls,
   streamType,
   title,
+  deviceId,
+  studyKeyPass,
+  onRequiresKeyVerification,
   onPlaybackError
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -123,6 +129,8 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
   const qualityMenuRef = useRef<HTMLDivElement | null>(null);
   const onPlaybackErrorRef = useRef(onPlaybackError);
   onPlaybackErrorRef.current = onPlaybackError;
+  const onRequiresKeyVerificationRef = useRef(onRequiresKeyVerification);
+  onRequiresKeyVerificationRef.current = onRequiresKeyVerification;
 
   const fallbackUrlsKey = (fallbackUrls || []).join('\n');
 
@@ -360,16 +368,25 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
 
     fetch(currentUrl, {
       method: 'GET',
+      credentials: 'include',
       headers: {
         Range: 'bytes=0-1',
         'X-Requested-With': 'XMLHttpRequest',
         ...(typeof window !== 'undefined' && window.location?.host
           ? { 'X-Client-Host': window.location.host }
-          : {})
+          : {}),
+        ...(deviceId ? { 'X-Device-ID': deviceId } : {}),
+        ...(studyKeyPass ? { 'X-Study-Pass': studyKeyPass } : {})
       },
       signal: controller.signal
     })
       .then((res) => {
+        if (res.status === 403) {
+          controller.abort();
+          setBuffering(false);
+          onRequiresKeyVerificationRef.current?.();
+          return;
+        }
         if (!res.ok) {
           controller.abort();
           advanceOrFail(activeIdx, `Stream returned HTTP ${res.status}.`);
@@ -395,7 +412,7 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
     return () => {
       controller.abort();
     };
-  }, [kind, currentUrl, candidateIndex, advanceOrFail]);
+  }, [kind, currentUrl, candidateIndex, advanceOrFail, deviceId, studyKeyPass]);
 
   // Clear spinner safely for direct external embeds (e.g. YouTube live embeds)
   useEffect(() => {
@@ -444,9 +461,16 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
         fragLoadingMaxRetry: 2,
         xhrSetup: (xhr) => {
           try {
+            xhr.withCredentials = true;
             xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
             if (typeof window !== 'undefined' && window.location?.host) {
               xhr.setRequestHeader('X-Client-Host', window.location.host);
+            }
+            if (deviceId) {
+              xhr.setRequestHeader('X-Device-ID', deviceId);
+            }
+            if (studyKeyPass) {
+              xhr.setRequestHeader('X-Study-Pass', studyKeyPass);
             }
           } catch {
             // ignore header restriction
@@ -522,6 +546,13 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
         if (disposed || !data?.fatal) return;
 
         const httpStatus = data?.response?.code;
+        if (httpStatus === 403) {
+          hls?.destroy();
+          if (hlsRef.current === hls) hlsRef.current = null;
+          setBuffering(false);
+          onRequiresKeyVerificationRef.current?.();
+          return;
+        }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMedia) {
           recoveredMedia = true;
           hls?.recoverMediaError();
@@ -566,7 +597,9 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
     attemptVideoPlay,
     candidateQualities,
     currentCandidateHeight,
-    stepDownQualityForSlowData
+    stepDownQualityForSlowData,
+    deviceId,
+    studyKeyPass
   ]);
 
   // Stall / rebuffer guard: step down quality automatically on slow data if buffering > 2.2s
@@ -744,7 +777,34 @@ export const StreamPlayer: React.FC<StreamPlayerProps> = ({
           playsInline
           controlsList="nodownload"
           onContextMenu={(e) => e.preventDefault()}
-          onError={() => advanceOrFail(candidateIndex, 'Video stream failed to load.')}
+          onError={() => {
+            if (kind === 'mp4' && currentUrl.startsWith('/api/stream-proxy')) {
+              const failedIdx = candidateIndex;
+              fetch(currentUrl, {
+                method: 'HEAD',
+                credentials: 'include',
+                headers: {
+                  'X-Requested-With': 'XMLHttpRequest',
+                  ...(typeof window !== 'undefined' && window.location?.host
+                    ? { 'X-Client-Host': window.location.host }
+                    : {}),
+                  ...(deviceId ? { 'X-Device-ID': deviceId } : {}),
+                  ...(studyKeyPass ? { 'X-Study-Pass': studyKeyPass } : {})
+                }
+              })
+                .then((r) => {
+                  if (r.status === 403) {
+                    setBuffering(false);
+                    onRequiresKeyVerificationRef.current?.();
+                    return;
+                  }
+                  advanceOrFail(failedIdx, 'Video stream failed to load.');
+                })
+                .catch(() => advanceOrFail(failedIdx, 'Video stream failed to load.'));
+              return;
+            }
+            advanceOrFail(candidateIndex, 'Video stream failed to load.');
+          }}
           className="w-full h-full bg-black object-contain"
         />
       ) : (

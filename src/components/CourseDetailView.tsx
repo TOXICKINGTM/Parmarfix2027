@@ -44,9 +44,11 @@ interface CourseDetailViewProps {
   detailError?: string;
   onRetryDetail?: () => void;
   loadingFolder?: boolean;
+  loadingMoreVideos?: boolean;
   folderError?: string;
   onOpenFolder?: (node: TreeNode) => void;
   onRetryFolder?: (node: TreeNode) => void;
+  onLoadMoreVideos?: (node: TreeNode, loadedCount: number) => void;
   onBack: () => void;
   isSaved: boolean;
   onToggleSave: (course: Course) => void;
@@ -64,6 +66,9 @@ interface CourseDetailViewProps {
   onOpenLogin?: () => void;
   hasNext?: boolean;
   hasPrev?: boolean;
+  deviceId?: string;
+  studyKeyPass?: string | null;
+  onRequiresKeyVerification?: () => void;
 }
 
 const DEFAULT_BATCH_THUMB = 'https://i.ibb.co/GfN6H9cB/IMG-20261128-091909-354.jpg';
@@ -127,7 +132,7 @@ const MediaThumb: React.FC<{
 };
 
 function getRecursiveStats(node: TreeNode): { videos: number; pdfs: number; tests: number; subfolders: number } {
-  let videos = node.videos?.length || 0;
+  let videos = Math.max(Number(node.total_videos || 0), node.videos?.length || 0);
   let pdfs = node.pdfs?.length || 0;
   let tests = node.tests?.length || 0;
   const children = node.children || [];
@@ -150,7 +155,7 @@ function getTreeTotals(nodes: TreeNode[]): { folders: number; videos: number; pd
   let pdfs = 0;
   for (const node of nodes || []) {
     folders++;
-    videos += node.videos?.length || 0;
+    videos += Math.max(Number(node.total_videos || 0), node.videos?.length || 0);
     pdfs += node.pdfs?.length || 0;
     if (node.children?.length) {
       const sub = getTreeTotals(node.children);
@@ -197,9 +202,11 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   detailError,
   onRetryDetail,
   loadingFolder = false,
+  loadingMoreVideos = false,
   folderError,
   onOpenFolder,
   onRetryFolder,
+  onLoadMoreVideos,
   onBack,
   isSaved,
   onToggleSave,
@@ -216,7 +223,10 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   onRetryVideo,
   onOpenLogin,
   hasNext,
-  hasPrev
+  hasPrev,
+  deviceId,
+  studyKeyPass,
+  onRequiresKeyVerification
 }) => {
   const [sectionTab, setSectionTab] = useState<'live' | 'content' | 'pdf'>('content');
   const [folderPathIds, setFolderPathIds] = useState<string[]>([]);
@@ -287,6 +297,13 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
   const visibleSubfolders = currentFolder ? currentFolder.children || [] : tree;
   const currentVideos = currentFolder?.videos || [];
   const currentPdfs = currentFolder?.pdfs || [];
+  const totalFolderVideos = currentFolder
+    ? Math.max(Number(currentFolder.total_videos || 0), currentVideos.length)
+    : currentVideos.length;
+  const hasMoreFolderVideos = Boolean(
+    currentFolder &&
+      (currentFolder.videos_has_more || currentVideos.length < totalFolderVideos)
+  );
 
   // Auto-select Videos or Notes tab depending on what exists in the opened folder
   useEffect(() => {
@@ -311,6 +328,8 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
       dateAndTime?: string;
       duration?: string;
       pdfLink?: string;
+      hasPdf?: boolean;
+      pdfRef?: string;
     }> = [];
     const pdfs: Array<{ pdf: LecturePdf; chapter: string }> = [];
     const matchedFolders: Array<{ node: TreeNode; pathIds: string[]; pathLabel: string }> = [];
@@ -338,7 +357,9 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
               liveStatus: v.isLive ? 'live' : 'recorded',
               dateAndTime: v.dateAndTime,
               duration: v.duration,
-              pdfLink: v.pdfLink
+              pdfLink: v.pdfLink,
+              hasPdf: v.hasPdf,
+              pdfRef: v.pdfRef
             });
           }
           if (q && v.title.toLowerCase().includes(q)) {
@@ -372,6 +393,8 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
       dateAndTime?: string;
       duration?: string;
       pdfLink?: string;
+      hasPdf?: boolean;
+      pdfRef?: string;
     }> = [
       ...batchLiveClasses.map((lc) => ({
         video: {
@@ -382,6 +405,8 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
           duration: lc.duration,
           dateAndTime: lc.dateAndTime,
           pdfLink: lc.pdfLink,
+          hasPdf: lc.hasPdf,
+          pdfRef: lc.pdfRef,
           streamUrl: lc.streamUrl,
           streamType: lc.streamType,
           fallbackUrls: lc.fallbackUrls
@@ -390,7 +415,9 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
         liveStatus: lc.liveStatus,
         dateAndTime: lc.dateAndTime,
         duration: lc.duration,
-        pdfLink: lc.pdfLink
+        pdfLink: lc.pdfLink,
+        hasPdf: lc.hasPdf,
+        pdfRef: lc.pdfRef
       })),
       ...lives.filter((l) => !seenLiveAssets.has(l.video.asset))
     ];
@@ -559,7 +586,7 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
               <span>{isCurrent ? 'Playing' : 'Watch'}</span>
             </button>
 
-            {video.pdfLink && (
+            {(video.hasPdf || video.pdfRef || video.pdfLink) && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -568,6 +595,8 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                     {
                       title: `${video.title} - Class Notes`,
                       link: video.pdfLink,
+                      pdfRef: video.pdfRef,
+                      hasPdf: Boolean(video.hasPdf || video.pdfRef || video.pdfLink),
                       dateAndTime: video.dateAndTime
                     },
                     chapterTitle,
@@ -954,6 +983,9 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                     fallbackUrls={activeVideo.fallbackUrls}
                     streamType={activeVideo.streamType}
                     title={activeVideo.title}
+                    deviceId={deviceId}
+                    studyKeyPass={studyKeyPass}
+                    onRequiresKeyVerification={onRequiresKeyVerification}
                     onPlaybackError={(reason) =>
                       setPlayerError(reason || 'Unable to load the video stream inside the player.')
                     }
@@ -1389,13 +1421,44 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
                         {currentPdfs.length === 0 && (
                           <div className="flex items-center gap-2 text-zinc-200 text-sm font-semibold tabular-nums">
                             <Video className="w-4 h-4 text-amber-400" />
-                            <span>Lectures ({currentVideos.length})</span>
+                            <span>
+                              Lectures ({currentVideos.length}
+                              {totalFolderVideos > currentVideos.length ? ` of ${totalFolderVideos}` : ''})
+                            </span>
                           </div>
                         )}
                         {currentVideos.map((video, vIdx) =>
                           renderLectureRow(video, currentChapterTitle, vIdx + 1, {
                             fallbackThumb: currentFolderThumb
                           })
+                        )}
+                        {hasMoreFolderVideos && currentFolder && onLoadMoreVideos && (
+                          <div className="pt-2 flex justify-center">
+                            <button
+                              type="button"
+                              onClick={() => onLoadMoreVideos(currentFolder, currentVideos.length)}
+                              disabled={loadingMoreVideos}
+                              className="min-h-[42px] px-5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50 transition tabular-nums"
+                            >
+                              {loadingMoreVideos ? (
+                                <>
+                                  <RotateCw className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                                  <span>Loading next 20 lectures...</span>
+                                </>
+                              ) : (
+                                <>
+                                  <span>
+                                    Load Next {Math.min(20, Math.max(1, totalFolderVideos - currentVideos.length))} Lectures
+                                  </span>
+                                  {totalFolderVideos > currentVideos.length && (
+                                    <span className="text-zinc-400">
+                                      ({totalFolderVideos - currentVideos.length} left)
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                            </button>
+                          </div>
                         )}
                       </div>
                     )}

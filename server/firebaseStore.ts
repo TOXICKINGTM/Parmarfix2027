@@ -283,6 +283,14 @@ export interface PersistedPinAccountRecord {
   updatedAt: number;
 }
 
+export interface PersistedDeviceStudyKeyRecord {
+  deviceId: string;
+  passId: string;
+  expiresAt: number;
+  verifiedAt: number;
+  updatedAt: number;
+}
+
 export interface PersistedSessionRecord {
   sessionId: string;
   sessionTokenHash: string;
@@ -491,6 +499,64 @@ export async function getCloudSession(sessionId: string): Promise<PersistedSessi
 export async function deleteCloudSession(sessionId: string): Promise<boolean> {
   if (!/^[a-f0-9]{16,96}$/.test(sessionId)) return false;
   return cloudDeleteDoc('parmar_sessions', sessionId);
+}
+
+export async function saveCloudDeviceStudyKey(
+  deviceId: string,
+  record: { passId: string; expiresAt: number; verifiedAt: number }
+): Promise<boolean> {
+  const cleanDevice = deviceId.trim();
+  const docId = `dev_${cleanDevice}`;
+  if (
+    !isValidDocIdSegment(cleanDevice) ||
+    !isValidDocIdSegment(docId) ||
+    !record.passId ||
+    !Number.isFinite(record.expiresAt) ||
+    record.expiresAt <= Date.now()
+  ) {
+    return false;
+  }
+
+  const payload: PersistedDeviceStudyKeyRecord = {
+    deviceId: cleanDevice,
+    passId: record.passId,
+    expiresAt: record.expiresAt,
+    verifiedAt: record.verifiedAt,
+    updatedAt: Date.now()
+  };
+
+  return cloudSetDoc('parmar_study_keys', docId, payload);
+}
+
+export async function getCloudDeviceStudyKey(
+  deviceId: string
+): Promise<PersistedDeviceStudyKeyRecord | null> {
+  const cleanDevice = deviceId.trim();
+  const docId = `dev_${cleanDevice}`;
+  if (!isValidDocIdSegment(cleanDevice) || !isValidDocIdSegment(docId)) {
+    return null;
+  }
+  const docData = await cloudGetDoc<PersistedDeviceStudyKeyRecord>('parmar_study_keys', docId);
+  const now = Date.now();
+  if (
+    !docData ||
+    typeof docData.passId !== 'string' ||
+    !docData.passId ||
+    !Number.isFinite(docData.expiresAt) ||
+    docData.expiresAt <= now
+  ) {
+    return null;
+  }
+  return docData;
+}
+
+export async function deleteCloudDeviceStudyKey(deviceId: string): Promise<boolean> {
+  const cleanDevice = deviceId.trim();
+  const docId = `dev_${cleanDevice}`;
+  if (!isValidDocIdSegment(cleanDevice) || !isValidDocIdSegment(docId)) {
+    return false;
+  }
+  return cloudDeleteDoc('parmar_study_keys', docId);
 }
 
 export async function saveCloudBatch(

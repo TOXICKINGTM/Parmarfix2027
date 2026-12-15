@@ -20,6 +20,11 @@ import {
   LecturePdf,
   Course
 } from '../types';
+import {
+  getIndexedLiveClasses,
+  saveIndexedLiveClasses,
+  mergeLiveClassesUnique
+} from '../utils/videoListIndexedDb';
 
 interface LiveClassesViewProps {
   authHeaders: Record<string, string>;
@@ -37,16 +42,68 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
   onBack
 }) => {
   const [classes, setClasses] = useState<LiveClassItem[]>([]);
+  const [totalClasses, setTotalClasses] = useState<number>(0);
+  const [hasMore, setHasMore] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
   const [query, setQuery] = useState<string>('');
   const [filter, setFilter] = useState<'all' | 'live' | 'recorded'>('all');
 
-  const fetchLiveClasses = useCallback(async () => {
+  const fetchDeltaLiveClasses = useCallback(
+    async (
+      existing: LiveClassItem[],
+      prevTotal: number,
+      prevHasMore: boolean
+    ) => {
+      try {
+        const res = await fetch('/api/live-classes/delta', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            ...authHeaders,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            knownIds: existing.map((c) => c.id || c.asset).filter(Boolean),
+            prevTotal,
+            headId: existing[0]?.id || existing[0]?.asset || '',
+            fullyLoaded: !prevHasMore,
+            limit: 20
+          }),
+          signal: AbortSignal.timeout(15000)
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!data) return;
+        const newItems: LiveClassItem[] = Array.isArray(data.newClasses) ? data.newClasses : [];
+        const serverTotal = Math.max(Number(data.total || 0), existing.length + newItems.length);
+        const merged = newItems.length > 0
+          ? mergeLiveClassesUnique(existing, newItems, 'prepend')
+          : existing;
+        const nextHasMore = merged.length < serverTotal;
+        if (newItems.length > 0 || serverTotal !== prevTotal) {
+          setClasses(merged);
+          setTotalClasses(serverTotal);
+          setHasMore(nextHasMore);
+          await saveIndexedLiveClasses({
+            classes: merged,
+            total: serverTotal,
+            hasMore: nextHasMore
+          });
+        }
+      } catch {
+        // Keep IndexedDB items visible when offline
+      }
+    },
+    [authHeaders]
+  );
+
+  const fetchInitialLivePage = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const res = await fetch('/api/live-classes', {
+      const res = await fetch('/api/live-classes?offset=0&limit=20', {
         credentials: 'include',
         headers: authHeaders,
         signal: AbortSignal.timeout(15000)
@@ -56,7 +113,17 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         return;
       }
       const data = await res.json().catch(() => null);
-      setClasses(Array.isArray(data?.classes) ? data.classes : []);
+      const list: LiveClassItem[] = Array.isArray(data?.classes) ? data.classes : [];
+      const total = Math.max(Number(data?.total || 0), list.length);
+      const more = Boolean(data?.hasMore ?? list.length < total);
+      setClasses(list);
+      setTotalClasses(total);
+      setHasMore(more);
+      await saveIndexedLiveClasses({
+        classes: list,
+        total,
+        hasMore: more
+      });
     } catch {
       setError('Network error while loading live classes.');
     } finally {
@@ -64,9 +131,59 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     }
   }, [authHeaders]);
 
+  const loadLiveClasses = useCallback(
+    async (isRefresh = false) => {
+      setError('');
+      const cached = await getIndexedLiveClasses();
+      if (cached && cached.classes.length > 0) {
+        setClasses(cached.classes);
+        setTotalClasses(cached.total);
+        setHasMore(cached.hasMore);
+        setLoading(false);
+        await fetchDeltaLiveClasses(cached.classes, cached.total, cached.hasMore);
+        return;
+      }
+      if (!isRefresh || !cached || cached.classes.length === 0) {
+        await fetchInitialLivePage();
+      }
+    },
+    [fetchDeltaLiveClasses, fetchInitialLivePage]
+  );
+
+  const handleLoadMoreLiveClasses = useCallback(async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    try {
+      const offset = classes.length;
+      const res = await fetch(`/api/live-classes?offset=${offset}&limit=20`, {
+        credentials: 'include',
+        headers: authHeaders,
+        signal: AbortSignal.timeout(15000)
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      const nextPage: LiveClassItem[] = Array.isArray(data?.classes) ? data.classes : [];
+      const merged = mergeLiveClassesUnique(classes, nextPage, 'append');
+      const total = Math.max(Number(data?.total || 0), merged.length);
+      const more = Boolean(data?.hasMore ?? merged.length < total);
+      setClasses(merged);
+      setTotalClasses(total);
+      setHasMore(more);
+      await saveIndexedLiveClasses({
+        classes: merged,
+        total,
+        hasMore: more
+      });
+    } catch {
+      // ignore transient error
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [authHeaders, classes, hasMore, loadingMore]);
+
   useEffect(() => {
-    fetchLiveClasses();
-  }, [fetchLiveClasses]);
+    void loadLiveClasses(false);
+  }, [loadLiveClasses]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -105,7 +222,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         </div>
 
         <button
-          onClick={fetchLiveClasses}
+          onClick={() => void loadLiveClasses(true)}
           disabled={loading}
           className="min-h-[38px] px-3.5 rounded-xl bg-[#0d0d10] hover:bg-zinc-900 border border-white/10 text-zinc-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
         >
@@ -150,7 +267,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
             <span>{error}</span>
           </div>
           <button
-            onClick={fetchLiveClasses}
+            onClick={() => void loadLiveClasses(true)}
             className="px-3 py-1.5 rounded-xl bg-white text-black font-semibold text-xs cursor-pointer"
           >
             Retry
@@ -165,8 +282,9 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
           ))}
         </div>
       ) : filtered.length > 0 ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filtered.map((item, idx) => (
+        <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filtered.map((item, idx) => (
             <div
               key={`${item.id}_${idx}`}
               className="rounded-2xl bg-[#09090b] border border-white/10 hover:border-white/20 p-4 flex flex-col justify-between gap-3 transition"
@@ -226,11 +344,16 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
                   <Play className="w-3.5 h-3.5 fill-current" />
                   <span>Watch Class</span>
                 </button>
-                {item.pdfLink && (
+                {(item.hasPdf || item.pdfRef || item.pdfLink) && (
                   <button
                     onClick={() =>
                       onViewPdf(
-                        { title: `${item.title} (Class Notes)`, link: item.pdfLink },
+                        {
+                          title: `${item.title} (Class Notes)`,
+                          link: item.pdfLink,
+                          pdfRef: item.pdfRef,
+                          hasPdf: Boolean(item.hasPdf || item.pdfRef || item.pdfLink)
+                        },
                         item.courseName,
                         idx + 1
                       )
@@ -246,6 +369,24 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
             </div>
           ))}
         </div>
+          {hasMore && !query.trim() && (
+            <div className="pt-3 flex justify-center">
+              <button
+                type="button"
+                onClick={() => void handleLoadMoreLiveClasses()}
+                disabled={loadingMore}
+                className="min-h-[42px] px-5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/15 text-zinc-100 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50 transition tabular-nums"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingMore ? 'animate-spin text-amber-400' : ''}`} />
+                <span>
+                  {loadingMore
+                    ? 'Loading next 20...'
+                    : `Load Next ${Math.min(20, Math.max(1, totalClasses - classes.length))} Classes`}
+                </span>
+              </button>
+            </div>
+          )}
+        </>
       ) : (
         <div className="p-10 text-center rounded-2xl oled-card space-y-3">
           <Radio className="w-9 h-9 text-zinc-600 mx-auto" />
@@ -260,11 +401,13 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
 };
 
 interface DailyUpdatesViewProps {
+  authHeaders?: Record<string, string>;
   onViewPdf: (pdf: LecturePdf, chapterTitle: string, index: number) => void;
   onBack: () => void;
 }
 
 export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
+  authHeaders,
   onViewPdf,
   onBack
 }) => {
@@ -280,6 +423,7 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
     try {
       const res = await fetch('/api/daily-updates', {
         credentials: 'include',
+        headers: authHeaders,
         signal: AbortSignal.timeout(15000)
       });
       if (!res.ok) {
@@ -293,7 +437,7 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [authHeaders]);
 
   useEffect(() => {
     fetchUpdates();
@@ -435,7 +579,12 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
                 key={`${item.id}_${idx}`}
                 onClick={() =>
                   onViewPdf(
-                    { title: item.title, link: item.pdfLink },
+                    {
+                      title: item.title,
+                      link: item.pdfLink,
+                      pdfRef: item.pdfRef,
+                      hasPdf: Boolean(item.hasPdf || item.pdfRef || item.pdfLink)
+                    },
                     'Daily & Monthly Current Affairs',
                     idx + 1
                   )
@@ -476,7 +625,12 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
                 key={`${mag.id}_${idx}`}
                 onClick={() =>
                   onViewPdf(
-                    { title: mag.title, link: mag.pdfLink },
+                    {
+                      title: mag.title,
+                      link: mag.pdfLink,
+                      pdfRef: mag.pdfRef,
+                      hasPdf: Boolean(mag.hasPdf || mag.pdfRef || mag.pdfLink)
+                    },
                     'Study Magazines & Bullet PDFs',
                     idx + 1
                   )
@@ -519,10 +673,19 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
               {notice.description && (
                 <p className="text-xs text-zinc-400">{notice.description}</p>
               )}
-              {notice.pdfLink && (
+              {(notice.hasPdf || notice.pdfRef || notice.pdfLink) && (
                 <button
                   onClick={() =>
-                    onViewPdf({ title: notice.title, link: notice.pdfLink }, 'Notices', idx + 1)
+                    onViewPdf(
+                      {
+                        title: notice.title,
+                        link: notice.pdfLink,
+                        pdfRef: notice.pdfRef,
+                        hasPdf: Boolean(notice.hasPdf || notice.pdfRef || notice.pdfLink)
+                      },
+                      'Notices',
+                      idx + 1
+                    )
                   }
                   className="btn-white-primary px-3 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
                 >

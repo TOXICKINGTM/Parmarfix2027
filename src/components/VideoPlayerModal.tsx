@@ -22,6 +22,9 @@ interface VideoPlayerModalProps {
   onOpenLogin?: () => void;
   hasNext?: boolean;
   hasPrev?: boolean;
+  deviceId?: string;
+  studyKeyPass?: string | null;
+  onRequiresKeyVerification?: () => void;
 }
 
 export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
@@ -43,7 +46,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onRetry,
   onOpenLogin,
   hasNext,
-  hasPrev
+  hasPrev,
+  deviceId,
+  studyKeyPass,
+  onRequiresKeyVerification
 }) => {
   const [isTheater, setIsTheater] = useState(false);
   const [playerError, setPlayerError] = useState<string>('');
@@ -178,6 +184,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               fallbackUrls={fallbackUrls}
               streamType={streamType}
               title={videoTitle}
+              deviceId={deviceId}
+              studyKeyPass={studyKeyPass}
+              onRequiresKeyVerification={onRequiresKeyVerification}
               onPlaybackError={(reason) =>
                 setPlayerError(reason || 'Unable to load the video stream inside the player.')
               }

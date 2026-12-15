@@ -23,9 +23,13 @@ interface PdfModalProps {
   onClose: () => void;
   title: string;
   link?: string;
+  loading?: boolean;
   courseTitle?: string;
   chapterTitle?: string;
   pdfIndex?: number;
+  deviceId?: string;
+  studyKeyPass?: string | null;
+  onRequiresKeyVerification?: () => void;
 }
 
 function getGoogleDrivePreviewUrl(url: string): string | null {
@@ -223,13 +227,23 @@ export const PdfModal: React.FC<PdfModalProps> = ({
   onClose,
   title,
   link,
+  loading = false,
   courseTitle,
   chapterTitle,
-  pdfIndex
+  pdfIndex,
+  deviceId,
+  studyKeyPass,
+  onRequiresKeyVerification
 }) => {
-  const safeLink = link && /^https?:\/\//i.test(link) ? link : '';
-  const drivePreviewUrl = safeLink ? getGoogleDrivePreviewUrl(safeLink) : null;
-  const proxiedPdfUrl = safeLink ? `/api/stream-proxy?url=${encodeURIComponent(safeLink)}` : '';
+  const trimmedLink = String(link || '').trim();
+  const isRelativeProxy = trimmedLink.startsWith('/api/stream-proxy');
+  const safeLink = isRelativeProxy || /^https?:\/\//i.test(trimmedLink) ? trimmedLink : '';
+  const drivePreviewUrl = safeLink && !isRelativeProxy ? getGoogleDrivePreviewUrl(safeLink) : null;
+  const proxiedPdfUrl = isRelativeProxy
+    ? safeLink
+    : safeLink && !drivePreviewUrl
+      ? `/api/stream-proxy?url=${encodeURIComponent(safeLink)}`
+      : '';
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -300,14 +314,17 @@ export const PdfModal: React.FC<PdfModalProps> = ({
         'X-Requested-With': 'XMLHttpRequest',
         ...(typeof window !== 'undefined' && window.location?.host
           ? { 'X-Client-Host': window.location.host }
-          : {})
+          : {}),
+        ...(deviceId ? { 'X-Device-ID': deviceId } : {}),
+        ...(studyKeyPass ? { 'X-Study-Pass': studyKeyPass } : {})
       };
 
       try {
         activeTask = pdfjsLib.getDocument({
           url: proxiedPdfUrl,
           rangeChunkSize: 262144,
-          httpHeaders: docHeaders
+          httpHeaders: docHeaders,
+          withCredentials: true
         });
 
         activeTask.onProgress = ({ loaded, total }: { loaded: number; total: number }) => {
@@ -352,7 +369,17 @@ export const PdfModal: React.FC<PdfModalProps> = ({
         // Fallback: direct full fetch into ArrayBuffer (handles servers with tricky range responses or images)
         try {
           setLoadingProgressText('Loading document...');
-          const resp = await fetch(proxiedPdfUrl, { headers: docHeaders });
+          const resp = await fetch(proxiedPdfUrl, {
+            credentials: 'include',
+            headers: docHeaders
+          });
+          if (resp.status === 403) {
+            const errJson = await resp.json().catch(() => null);
+            if (!cancelled && (errJson?.requiresKeyVerification || resp.status === 403)) {
+              onRequiresKeyVerification?.();
+              return;
+            }
+          }
           if (!resp.ok) {
             throw new Error(`Document returned HTTP ${resp.status}`);
           }
@@ -384,6 +411,10 @@ export const PdfModal: React.FC<PdfModalProps> = ({
           setLoadingPdf(false);
         } catch (fallbackErr: any) {
           if (!cancelled) {
+            if (primaryErr?.status === 403 || fallbackErr?.status === 403) {
+              onRequiresKeyVerification?.();
+              return;
+            }
             setPdfError(
               fallbackErr?.message ||
                 primaryErr?.message ||
@@ -406,7 +437,7 @@ export const PdfModal: React.FC<PdfModalProps> = ({
         activeDoc.cleanup().catch(() => {});
       }
     };
-  }, [isOpen, proxiedPdfUrl, drivePreviewUrl, reloadNonce]);
+  }, [isOpen, proxiedPdfUrl, drivePreviewUrl, reloadNonce, deviceId, studyKeyPass, onRequiresKeyVerification]);
 
   const registerPageRef = useCallback((pageNumber: number, el: HTMLDivElement | null) => {
     if (el) {
@@ -446,13 +477,20 @@ export const PdfModal: React.FC<PdfModalProps> = ({
     setDownloading(true);
     try {
       const resp = await fetch(proxiedPdfUrl, {
+        credentials: 'include',
         headers: {
           'X-Requested-With': 'XMLHttpRequest',
           ...(typeof window !== 'undefined' && window.location?.host
             ? { 'X-Client-Host': window.location.host }
-            : {})
+            : {}),
+          ...(deviceId ? { 'X-Device-ID': deviceId } : {}),
+          ...(studyKeyPass ? { 'X-Study-Pass': studyKeyPass } : {})
         }
       });
+      if (resp.status === 403) {
+        onRequiresKeyVerification?.();
+        return;
+      }
       if (!resp.ok) throw new Error('Download failed');
       const blob = await resp.blob();
       const blobUrl = URL.createObjectURL(blob);
@@ -601,7 +639,17 @@ export const PdfModal: React.FC<PdfModalProps> = ({
         )}
 
         {/* Body: In-App PDF.js Canvas Reader (no external Chrome PDF redirect) */}
-        {safeLink ? (
+        {loading ? (
+          <div className="flex-1 min-h-[260px] bg-[#070709] flex flex-col items-center justify-center gap-3 text-center p-6">
+            <div className="w-9 h-9 border-2 border-white/20 border-t-emerald-400 rounded-full animate-spin" />
+            <p className="text-sm font-medium text-zinc-200 font-heading">
+              Preparing PDF notes...
+            </p>
+            <p className="text-xs text-zinc-500">
+              Verifying 24-hour device access pass
+            </p>
+          </div>
+        ) : safeLink ? (
           drivePreviewUrl ? (
             <div className="flex-1 bg-black flex flex-col min-h-0">
               <iframe
