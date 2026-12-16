@@ -262,6 +262,8 @@ export interface PersistedAccountRecord {
   tokenExpiresAt?: number;
   deviceId?: string;
   identifier?: string;
+  encryptedCredential?: string;
+  hasSavedPassword?: boolean;
   username?: string;
   usernameKey?: string;
   enrolledBatchIds?: string[];
@@ -343,7 +345,10 @@ export async function saveCloudAccountTokens(record: PersistedAccountRecord): Pr
   const merged: PersistedAccountRecord = {
     ...(existing || {}),
     ...record,
+    identifier: record.identifier || existing?.identifier,
     refreshToken: record.refreshToken || existing?.refreshToken || '',
+    encryptedCredential: record.encryptedCredential || existing?.encryptedCredential,
+    hasSavedPassword: Boolean(record.hasSavedPassword || existing?.hasSavedPassword || record.encryptedCredential || existing?.encryptedCredential),
     username: record.username || existing?.username,
     usernameKey: record.usernameKey || existing?.usernameKey,
     enrolledBatchIds:
@@ -353,6 +358,7 @@ export async function saveCloudAccountTokens(record: PersistedAccountRecord): Pr
     updatedAt: Date.now()
   };
   const saved = await cloudSetDoc('parmar_accounts', record.upstreamUserId, merged);
+  cachedCloudAccounts = null;
 
   if (merged.usernameKey) {
     const existingPin = await cloudGetDoc<PersistedPinAccountRecord>('parmar_pin_accounts', merged.usernameKey);
@@ -387,7 +393,7 @@ export async function getCloudAccountByIdentifier(
   const allAccounts = await cloudGetCollectionMap<PersistedAccountRecord>('parmar_accounts');
   let bestMatch: PersistedAccountRecord | null = null;
   for (const acc of Object.values(allAccounts)) {
-    if (!acc || !acc.upstreamToken) continue;
+    if (!acc || (!acc.upstreamToken && !acc.encryptedCredential)) continue;
     const accId = String(acc.identifier || '').trim().toLowerCase();
     const accEmail = String(acc.user?.email || '').trim().toLowerCase();
     const accPhone = String(acc.user?.phone || '').trim().toLowerCase();
@@ -402,6 +408,10 @@ export async function getCloudAccountByIdentifier(
 
 let cachedCloudAccounts: { data: PersistedAccountRecord[]; expiresAt: number } | null = null;
 
+export function invalidateCloudAccountsCache(): void {
+  cachedCloudAccounts = null;
+}
+
 export async function loadAllCloudAccounts(force = false): Promise<PersistedAccountRecord[]> {
   if (!force && cachedCloudAccounts && Date.now() < cachedCloudAccounts.expiresAt) {
     return cachedCloudAccounts.data;
@@ -411,18 +421,36 @@ export async function loadAllCloudAccounts(force = false): Promise<PersistedAcco
   const ingest = (map: Record<string, PersistedAccountRecord> | null | undefined) => {
     if (!map || typeof map !== 'object') return;
     for (const [k, acc] of Object.entries(map)) {
-      if (!acc || typeof acc !== 'object' || !acc.upstreamToken) continue;
+      if (!acc || typeof acc !== 'object' || (!acc.upstreamToken && !acc.encryptedCredential)) continue;
       const uid = String(acc.upstreamUserId || k || '').trim();
       if (!uid) continue;
       const existing = byUserId.get(uid);
       if (!existing || (acc.updatedAt || 0) >= (existing.updatedAt || 0)) {
         byUserId.set(uid, {
+          ...(existing || {}),
           ...acc,
           upstreamUserId: uid,
+          identifier: acc.identifier || existing?.identifier,
+          encryptedCredential: acc.encryptedCredential || existing?.encryptedCredential,
+          hasSavedPassword: Boolean(
+            acc.hasSavedPassword || existing?.hasSavedPassword || acc.encryptedCredential || existing?.encryptedCredential
+          ),
+          refreshToken: acc.refreshToken || existing?.refreshToken || '',
           enrolledBatchIds: Array.from(
             new Set([...(existing?.enrolledBatchIds || []), ...(acc.enrolledBatchIds || [])])
           )
         });
+      } else if (existing) {
+        existing.enrolledBatchIds = Array.from(
+          new Set([...(existing.enrolledBatchIds || []), ...(acc.enrolledBatchIds || [])])
+        );
+        if (!existing.encryptedCredential && acc.encryptedCredential) {
+          existing.encryptedCredential = acc.encryptedCredential;
+          existing.hasSavedPassword = true;
+        }
+        if (!existing.identifier && acc.identifier) {
+          existing.identifier = acc.identifier;
+        }
       }
     }
   };
@@ -478,6 +506,7 @@ export async function saveCloudPinAccount(
       user: { ...(existingAcc?.user || record.user), username: norm.username },
       updatedAt: Date.now()
     });
+    cachedCloudAccounts = null;
   }
 
   return savedPin;

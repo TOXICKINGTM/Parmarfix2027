@@ -12,6 +12,7 @@ import {
   getCloudAccountByUserId,
   getCloudAccountByIdentifier,
   loadAllCloudAccounts,
+  invalidateCloudAccountsCache,
   getCloudPinAccount,
   saveCloudPinAccount,
   saveCloudSession,
@@ -25,7 +26,8 @@ import {
   normalizePinUsername,
   isValidPinInput,
   verifyPinConstantTime,
-  hashSessionToken
+  hashSessionToken,
+  type PersistedAccountRecord
 } from './server/firebaseStore';
 import {
   STUDY_KEY_DURATION_MS,
@@ -50,6 +52,41 @@ const STUDY_KEY_COOKIE_NAME = 'l2r_sk_pass';
 const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const STREAM_SEAL_KEY = crypto.createHash('sha256').update(`l2r-stream-seal:${SESSION_SECRET}`).digest();
+const CRED_SEAL_KEY = crypto.createHash('sha256').update(`l2r-cred-seal:${SESSION_SECRET}`).digest();
+
+function sealLoginCredential(identifier: string, password: string): string {
+  const payload = JSON.stringify({
+    i: identifier.trim(),
+    p: password.trim(),
+    t: Date.now()
+  });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', CRED_SEAL_KEY, iv);
+  const enc = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, enc]).toString('base64url');
+}
+
+function unsealLoginCredential(sealed?: string | null): { identifier: string; password: string } | null {
+  if (!sealed || typeof sealed !== 'string') return null;
+  try {
+    const raw = Buffer.from(sealed, 'base64url');
+    if (raw.length < 29) return null;
+    const iv = raw.subarray(0, 12);
+    const tag = raw.subarray(12, 28);
+    const enc = raw.subarray(28);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', CRED_SEAL_KEY, iv);
+    decipher.setAuthTag(tag);
+    const jsonStr = Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(jsonStr);
+    if (typeof parsed?.i === 'string' && parsed.i && typeof parsed?.p === 'string' && parsed.p) {
+      return { identifier: parsed.i, password: parsed.p };
+    }
+  } catch {
+    // ignore invalid or differently keyed ciphertext
+  }
+  return null;
+}
 
 interface ClientGuardBinding {
   uaHash: string;
@@ -314,6 +351,7 @@ interface NormalizedCourse {
   synced?: boolean;
   unlockedForAll?: boolean;
   syncedByUserId?: string;
+  ownerUserIds?: string[];
   description?: string;
   features?: string[];
   validity?: string;
@@ -1435,64 +1473,99 @@ async function ensureFreshUpstreamToken(
   }
 
   const candidateRefreshToken = session.refreshToken || cloudAcc?.refreshToken || '';
-  if (!candidateRefreshToken) return false;
+  if (candidateRefreshToken) {
+    const authHeaders = buildAppxAuthHeaders(session.upstreamToken, session.upstreamUserId);
+    const endpoints = [
+      { url: `${PARMAR_API_BASE}/post/refreshToken`, method: 'POST' },
+      { url: `${PARMAR_API_BASE}/post/refresh_token`, method: 'POST' },
+      { url: `${PARMAR_API_BASE}/post/renewToken`, method: 'POST' },
+      {
+        url: `${PARMAR_API_BASE}/get/refreshToken?refresh_token=${encodeURIComponent(candidateRefreshToken)}&userid=${encodeURIComponent(session.upstreamUserId)}`,
+        method: 'GET'
+      }
+    ];
 
-  const authHeaders = buildAppxAuthHeaders(session.upstreamToken, session.upstreamUserId);
-  const endpoints = [
-    { url: `${PARMAR_API_BASE}/post/refreshToken`, method: 'POST' },
-    { url: `${PARMAR_API_BASE}/post/refresh_token`, method: 'POST' },
-    { url: `${PARMAR_API_BASE}/post/renewToken`, method: 'POST' },
-    {
-      url: `${PARMAR_API_BASE}/get/refreshToken?refresh_token=${encodeURIComponent(candidateRefreshToken)}&userid=${encodeURIComponent(session.upstreamUserId)}`,
-      method: 'GET'
+    for (const ep of endpoints) {
+      try {
+        const res = await fetch(ep.url, {
+          method: ep.method,
+          headers:
+            ep.method === 'POST'
+              ? { ...authHeaders, 'Content-Type': 'application/x-www-form-urlencoded' }
+              : authHeaders,
+          ...(ep.method === 'POST'
+            ? {
+                body: new URLSearchParams({
+                  refresh_token: candidateRefreshToken,
+                  userid: session.upstreamUserId,
+                  device_id: session.deviceId || getStableDeviceId(session.upstreamUserId)
+                }).toString()
+              }
+            : {}),
+          signal: AbortSignal.timeout(6000)
+        });
+        if (!res.ok) continue;
+        const json: any = await res.json().catch(() => null);
+        const { upstreamToken: newToken, refreshToken: newRefresh, tokenExpiresAt } =
+          extractUpstreamTokensFromPayload(json);
+        if (newToken && newToken !== session.upstreamToken) {
+          session.upstreamToken = newToken;
+          session.refreshToken = newRefresh || candidateRefreshToken;
+          session.tokenExpiresAt = tokenExpiresAt;
+          sessionStore.set(session.sessionId, session);
+          await Promise.all([
+            persistSessionToCloud(session),
+            saveCloudAccountTokens({
+              upstreamUserId: session.upstreamUserId,
+              upstreamToken: newToken,
+              refreshToken: session.refreshToken,
+              tokenExpiresAt,
+              deviceId: session.deviceId,
+              username: session.username,
+              user: session.user,
+              updatedAt: Date.now()
+            })
+          ]).catch(() => {});
+          invalidateCloudAccountsCache();
+          return true;
+        }
+      } catch {
+        // Try next refresh endpoint
+      }
     }
-  ];
+  }
 
-  for (const ep of endpoints) {
-    try {
-      const res = await fetch(ep.url, {
-        method: ep.method,
-        headers:
-          ep.method === 'POST'
-            ? { ...authHeaders, 'Content-Type': 'application/x-www-form-urlencoded' }
-            : authHeaders,
-        ...(ep.method === 'POST'
-          ? {
-              body: new URLSearchParams({
-                refresh_token: candidateRefreshToken,
-                userid: session.upstreamUserId,
-                device_id: session.deviceId || getStableDeviceId(session.upstreamUserId)
-              }).toString()
-            }
-          : {}),
-        signal: AbortSignal.timeout(6000)
-      });
-      if (!res.ok) continue;
-      const json: any = await res.json().catch(() => null);
-      const { upstreamToken: newToken, refreshToken: newRefresh, tokenExpiresAt } =
-        extractUpstreamTokensFromPayload(json);
-      if (newToken && newToken !== session.upstreamToken) {
-        session.upstreamToken = newToken;
-        session.refreshToken = newRefresh || candidateRefreshToken;
-        session.tokenExpiresAt = tokenExpiresAt;
+  // Fallback: silently re-authenticate via AES-256-GCM sealed credentials stored in Firebase
+  if (cloudAcc?.encryptedCredential) {
+    const creds = unsealLoginCredential(cloudAcc.encryptedCredential);
+    if (creds) {
+      const relogin = await performParmarPasswordLogin(
+        creds.identifier,
+        creds.password,
+        session.deviceId || cloudAcc.deviceId
+      ).catch(() => null);
+      if (relogin && relogin.ok && relogin.upstreamToken) {
+        session.upstreamToken = relogin.upstreamToken;
+        session.refreshToken = relogin.refreshToken || session.refreshToken;
+        session.tokenExpiresAt = relogin.tokenExpiresAt;
         sessionStore.set(session.sessionId, session);
         await Promise.all([
           persistSessionToCloud(session),
           saveCloudAccountTokens({
+            ...cloudAcc,
             upstreamUserId: session.upstreamUserId,
-            upstreamToken: newToken,
-            refreshToken: session.refreshToken,
-            tokenExpiresAt,
-            deviceId: session.deviceId,
-            username: session.username,
-            user: session.user,
+            upstreamToken: relogin.upstreamToken,
+            refreshToken: relogin.refreshToken || cloudAcc.refreshToken || '',
+            tokenExpiresAt: relogin.tokenExpiresAt,
+            deviceId: relogin.deviceId,
+            identifier: creds.identifier,
+            user: relogin.userProfile || session.user,
             updatedAt: Date.now()
           })
         ]).catch(() => {});
+        invalidateCloudAccountsCache();
         return true;
       }
-    } catch {
-      // Try next refresh endpoint
     }
   }
 
@@ -1930,14 +2003,96 @@ async function ensureEnvParmarAuth(forceRelogin = false): Promise<EnvParmarAuthC
 }
 
 const userEnrolledCourseIdsCache = new Map<string, Set<string>>();
+const lastContributorReauthAttempt = new Map<string, number>();
 
 function isUserLikelyCourseOwner(userId: string | null | undefined, courseId: string): boolean {
   const cleanUserId = String(userId || '').trim();
   if (!cleanUserId) return false;
   const cachedIds = userEnrolledCourseIdsCache.get(cleanUserId);
   if (cachedIds?.has(courseId)) return true;
-  if (syncedDb.batches[courseId]?.course?.syncedByUserId === cleanUserId) return true;
+  const course = syncedDb.batches[courseId]?.course;
+  if (course?.syncedByUserId === cleanUserId) return true;
+  if (Array.isArray(course?.ownerUserIds) && course.ownerUserIds.includes(cleanUserId)) return true;
   return false;
+}
+
+async function refreshContributorAccountAuth(
+  acc: PersistedAccountRecord,
+  forceAttempt = false
+): Promise<{ token: string; userId: string } | null> {
+  const uid = String(acc.upstreamUserId || '').trim();
+  if (!uid) return null;
+
+  const lastTry = lastContributorReauthAttempt.get(uid) || 0;
+  if (!forceAttempt && Date.now() - lastTry < 2 * 60 * 1000) {
+    return acc.upstreamToken && !isJwtExpired(acc.upstreamToken)
+      ? { token: acc.upstreamToken, userId: uid }
+      : null;
+  }
+  lastContributorReauthAttempt.set(uid, Date.now());
+
+  // 1. Try refresh_token first if present
+  if (acc.refreshToken && acc.upstreamToken) {
+    const authHeaders = buildAppxAuthHeaders(acc.upstreamToken, uid);
+    const endpoints = [
+      { url: `${PARMAR_API_BASE}/post/refreshToken`, method: 'POST' },
+      { url: `${PARMAR_API_BASE}/post/refresh_token`, method: 'POST' },
+      { url: `${PARMAR_API_BASE}/post/renewToken`, method: 'POST' }
+    ];
+    for (const ep of endpoints) {
+      try {
+        const res = await fetch(ep.url, {
+          method: ep.method,
+          headers: { ...authHeaders, 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            refresh_token: acc.refreshToken,
+            userid: uid,
+            device_id: acc.deviceId || getStableDeviceId(uid)
+          }).toString(),
+          signal: AbortSignal.timeout(5000)
+        });
+        if (!res.ok) continue;
+        const json: any = await res.json().catch(() => null);
+        const { upstreamToken: newToken, refreshToken: newRefresh, tokenExpiresAt } =
+          extractUpstreamTokensFromPayload(json);
+        if (newToken && newToken !== acc.upstreamToken && !isJwtExpired(newToken)) {
+          await saveCloudAccountTokens({
+            ...acc,
+            upstreamUserId: uid,
+            upstreamToken: newToken,
+            refreshToken: newRefresh || acc.refreshToken,
+            tokenExpiresAt,
+            updatedAt: Date.now()
+          }).catch(() => false);
+          return { token: newToken, userId: uid };
+        }
+      } catch {
+        // try next endpoint
+      }
+    }
+  }
+
+  // 2. Re-authenticate silently using saved encrypted ID + password from Firebase
+  const creds = unsealLoginCredential(acc.encryptedCredential);
+  if (creds) {
+    const relogin = await performParmarPasswordLogin(creds.identifier, creds.password, acc.deviceId).catch(() => null);
+    if (relogin && relogin.ok && relogin.upstreamToken) {
+      await saveCloudAccountTokens({
+        ...acc,
+        upstreamUserId: relogin.resolvedUserId || uid,
+        upstreamToken: relogin.upstreamToken,
+        refreshToken: relogin.refreshToken || acc.refreshToken,
+        tokenExpiresAt: relogin.tokenExpiresAt,
+        deviceId: relogin.deviceId,
+        identifier: creds.identifier,
+        user: relogin.userProfile || acc.user,
+        updatedAt: Date.now()
+      }).catch(() => false);
+      return { token: relogin.upstreamToken, userId: relogin.resolvedUserId || uid };
+    }
+  }
+
+  return null;
 }
 
 async function getSilentPlaybackFallbackAuth(courseId?: string): Promise<{
@@ -1952,42 +2107,81 @@ async function getSilentPlaybackFallbackCandidates(courseId?: string): Promise<
   Array<{
     token: string;
     userId: string;
+    account?: PersistedAccountRecord;
+    isCourseOwner?: boolean;
   }>
 > {
   const cleanCourseId = String(courseId || '').trim();
-  const out: Array<{ token: string; userId: string }> = [];
+  const out: Array<{
+    token: string;
+    userId: string;
+    account?: PersistedAccountRecord;
+    isCourseOwner?: boolean;
+  }> = [];
   const seenUid = new Set<string>();
 
-  const pushAuth = (token?: string | null, userId?: string | null) => {
+  const pushAuth = (
+    token?: string | null,
+    userId?: string | null,
+    account?: PersistedAccountRecord,
+    isCourseOwner = false
+  ) => {
     const cleanTok = String(token || '').trim();
     const cleanUid = String(userId || '').trim();
     if (!cleanTok || !cleanUid || isJwtExpired(cleanTok) || seenUid.has(cleanUid)) return;
     seenUid.add(cleanUid);
-    out.push({ token: cleanTok, userId: cleanUid });
+    out.push({ token: cleanTok, userId: cleanUid, account, isCourseOwner });
   };
 
-  const contributorId = cleanCourseId ? syncedDb.batches[cleanCourseId]?.course?.syncedByUserId : undefined;
-  if (contributorId) {
-    const cloudAcc = await getCloudAccountByUserId(contributorId).catch(() => null);
-    pushAuth(cloudAcc?.upstreamToken, cloudAcc?.upstreamUserId || contributorId);
+  const course = cleanCourseId ? syncedDb.batches[cleanCourseId]?.course : undefined;
+  const ownerIds = Array.from(
+    new Set(
+      [
+        ...(course?.syncedByUserId ? [course.syncedByUserId] : []),
+        ...(Array.isArray(course?.ownerUserIds) ? course.ownerUserIds : [])
+      ].filter(Boolean)
+    )
+  );
+
+  for (const ownerUid of ownerIds) {
+    const cloudAcc = await getCloudAccountByUserId(ownerUid).catch(() => null);
+    if (cloudAcc) {
+      if (cloudAcc.upstreamToken && !isJwtExpired(cloudAcc.upstreamToken)) {
+        pushAuth(cloudAcc.upstreamToken, cloudAcc.upstreamUserId || ownerUid, cloudAcc, true);
+      } else {
+        const refreshed = await refreshContributorAccountAuth(cloudAcc).catch(() => null);
+        if (refreshed) {
+          pushAuth(refreshed.token, refreshed.userId, { ...cloudAcc, upstreamToken: refreshed.token }, true);
+        }
+      }
+    }
   }
 
   const allCloudAccounts = await loadAllCloudAccounts().catch(() => []);
   if (cleanCourseId) {
     for (const acc of allCloudAccounts) {
       if (Array.isArray(acc.enrolledBatchIds) && acc.enrolledBatchIds.includes(cleanCourseId)) {
-        pushAuth(acc.upstreamToken, acc.upstreamUserId);
+        if (acc.upstreamToken && !isJwtExpired(acc.upstreamToken)) {
+          pushAuth(acc.upstreamToken, acc.upstreamUserId, acc, true);
+        } else if (!seenUid.has(acc.upstreamUserId)) {
+          const refreshed = await refreshContributorAccountAuth(acc).catch(() => null);
+          if (refreshed) {
+            pushAuth(refreshed.token, refreshed.userId, { ...acc, upstreamToken: refreshed.token }, true);
+          }
+        }
       }
     }
   }
 
   const envAuth = await ensureEnvParmarAuth().catch(() => null);
   if (envAuth?.token && envAuth?.userId) {
-    pushAuth(envAuth.token, envAuth.userId);
+    pushAuth(envAuth.token, envAuth.userId, undefined, false);
   }
 
   for (const acc of allCloudAccounts) {
-    pushAuth(acc.upstreamToken, acc.upstreamUserId);
+    if (acc.upstreamToken && !isJwtExpired(acc.upstreamToken)) {
+      pushAuth(acc.upstreamToken, acc.upstreamUserId, acc, false);
+    }
   }
 
   return out;
@@ -2609,6 +2803,20 @@ function mergeCourseRecords(existing: NormalizedCourse, incoming: NormalizedCour
     unlockedForAll: Boolean(existing.unlockedForAll || incoming.unlockedForAll),
     ...(incoming.syncedByUserId || existing.syncedByUserId
       ? { syncedByUserId: incoming.syncedByUserId || existing.syncedByUserId }
+      : {}),
+    ...(existing.ownerUserIds?.length || incoming.ownerUserIds?.length || existing.syncedByUserId || incoming.syncedByUserId
+      ? {
+          ownerUserIds: Array.from(
+            new Set(
+              [
+                ...(existing.ownerUserIds || []),
+                ...(incoming.ownerUserIds || []),
+                ...(existing.syncedByUserId ? [existing.syncedByUserId] : []),
+                ...(incoming.syncedByUserId ? [incoming.syncedByUserId] : [])
+              ].filter(Boolean)
+            )
+          )
+        }
       : {}),
     features: incoming.features?.length ? incoming.features : existing.features,
     description: incoming.description || existing.description,
@@ -4305,6 +4513,9 @@ async function fetchAndRegisterEnrolledCourses(
 ): Promise<{ enrolledCourses: NormalizedCourse[]; enrolledIds: string[] }> {
   if (!token || !userId) return { enrolledCourses: [], enrolledIds: [] };
   const enrolledCourses = await fetchAllUserEnrolledCourses(token, userId);
+  if (enrolledCourses.length > 0) {
+    userEnrolledCourseIdsCache.set(userId, new Set(enrolledCourses.map((c) => c.id)));
+  }
 
   const updatedIds: string[] = [];
   for (const c of enrolledCourses) {
@@ -4314,13 +4525,15 @@ async function fetchAndRegisterEnrolledCourses(
           ...c,
           enrolled: true,
           unlockedForAll: true,
-          syncedByUserId: userId
+          syncedByUserId: userId,
+          ownerUserIds: [userId]
         })
       : {
           ...c,
           enrolled: true,
           unlockedForAll: true,
-          syncedByUserId: userId
+          syncedByUserId: userId,
+          ownerUserIds: [userId]
         };
     if (existing?.tree && (isPublicOnlyTree(existing.tree) || treeHasUnloadedFolders(existing.tree))) {
       mergedCourse.synced = false;
@@ -4364,6 +4577,201 @@ function getStableDeviceId(identifier: string, clientDeviceId?: unknown): string
   }
   const cleanId = identifier.trim().toLowerCase();
   return `l2r_${crypto.createHash('sha256').update(`parmar:${cleanId}`).digest('hex').slice(0, 16)}`;
+}
+
+interface MissingStreamVideoItem {
+  asset: string;
+  title: string;
+  videoId: string;
+  ytFlag: number;
+  duration?: string;
+}
+
+function collectVideosMissingStreams(
+  courseId: string,
+  nodes: any[],
+  videoStreams: Record<string, StoredVideoStream>
+): MissingStreamVideoItem[] {
+  const missing: MissingStreamVideoItem[] = [];
+  const seen = new Set<string>();
+
+  const walk = (list: any[]) => {
+    for (const node of list || []) {
+      if (!node || typeof node !== 'object') continue;
+      for (const v of node.videos || []) {
+        const asset = String(v?.asset || '').trim();
+        if (!asset || !asset.startsWith('parmar:') || seen.has(asset)) continue;
+        seen.add(asset);
+
+        const parts = asset.split(':');
+        const videoId = parts[2] || '';
+        const ytFlag = Number(parts[5] || '0');
+        if (!videoId || videoId === 'demo') continue;
+
+        const existing = videoStreams?.[asset];
+        const cleanExisting = existing ? sanitizeStreamCandidates(existing.candidates || []) : [];
+        const expired = cleanExisting.length > 0 && hasExpiredOrEphemeralPrimary(cleanExisting, existing?.updatedAt);
+        if (cleanExisting.length > 0 && !expired) continue;
+
+        const fallback = findLocalFallbackStream(courseId, asset, v.title, v.duration);
+        if (
+          fallback &&
+          (fallback.matchType === 'videoId' || fallback.matchType === 'titleDuration') &&
+          fallback.match.entry.candidates.length > 0
+        ) {
+          videoStreams[asset] = {
+            ...fallback.match.entry,
+            title: String(v.title || fallback.match.entry.title || '').trim(),
+            updatedAt: Date.now()
+          };
+          continue;
+        }
+
+        missing.push({
+          asset,
+          title: String(v.title || 'Lecture').trim(),
+          videoId,
+          ytFlag,
+          duration: v.duration ? String(v.duration) : undefined
+        });
+      }
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        walk(node.children);
+      }
+    }
+  };
+
+  walk(nodes || []);
+  return missing;
+}
+
+const activeCourseStreamBackfills = new Map<string, Promise<number>>();
+
+function backfillMissingCourseStreams(
+  courseId: string,
+  token: string,
+  userId: string
+): Promise<number> {
+  const batch = syncedDb.batches[courseId];
+  if (!batch || !token || !userId) return Promise.resolve(0);
+
+  const key = `${courseId}:${userId}`;
+  const existing = activeCourseStreamBackfills.get(key);
+  if (existing) return existing;
+
+  const task = appxBackgroundSyncContext.run(true, async () => {
+    const currentBatch = syncedDb.batches[courseId];
+    if (!currentBatch) return 0;
+
+    const missing = collectVideosMissingStreams(
+      courseId,
+      currentBatch.tree || [],
+      currentBatch.videoStreams
+    );
+    if (missing.length === 0) return 0;
+
+    let resolvedCount = 0;
+    let unsavedCount = 0;
+    const CONCURRENCY = 3;
+
+    for (let i = 0; i < missing.length; i += CONCURRENCY) {
+      if (Date.now() < appxCooldownUntil) {
+        const waitMs = appxCooldownUntil - Date.now();
+        if (waitMs > 0 && waitMs <= 15_000) {
+          await new Promise((r) => setTimeout(r, waitMs + 250));
+        } else {
+          break;
+        }
+      }
+
+      const chunk = missing.slice(i, i + CONCURRENCY);
+      await Promise.all(
+        chunk.map(async (item) => {
+          const liveDetails = await fetchLiveVideoCandidatesFromParmar(
+            courseId,
+            item.videoId,
+            item.ytFlag,
+            token,
+            userId
+          ).catch(() => null);
+          if (!liveDetails || liveDetails.candidates.length === 0) return;
+
+          const streamEntry: StoredVideoStream = {
+            title: liveDetails.title || item.title,
+            ytFlag: item.ytFlag,
+            candidates: sanitizeStreamCandidates(liveDetails.candidates),
+            updatedAt: Date.now(),
+            resolvedFromDetails: true,
+            ...(liveDetails.cookieHeader ? { cookieHeader: liveDetails.cookieHeader } : {}),
+            ...(liveDetails.freeFlag !== undefined ? { freeFlag: liveDetails.freeFlag } : {})
+          };
+          if (streamEntry.candidates.length === 0) return;
+
+          videoStreamCache.set(item.asset, {
+            ...streamEntry,
+            expiresAt: Date.now() + 30 * 60 * 1000
+          });
+          if (syncedDb.batches[courseId]) {
+            syncedDb.batches[courseId].videoStreams[item.asset] = streamEntry;
+            resolvedCount++;
+            unsavedCount++;
+          }
+        })
+      );
+
+      if (unsavedCount >= 15) {
+        unsavedCount = 0;
+        const b = syncedDb.batches[courseId];
+        if (b) {
+          b.tree = reconcileTreeWithStoredStreams(b.tree || [], b.videoStreams || {}, courseId);
+          b.course.unlockedForAll = true;
+          b.course.ownerUserIds = Array.from(new Set([...(b.course.ownerUserIds || []), userId]));
+          if (!b.course.syncedByUserId) b.course.syncedByUserId = userId;
+          b.syncedAt = Date.now();
+          syncedDb.updatedAt = Date.now();
+          saveSyncedDb();
+          void saveCloudBatch(courseId, b).catch(() => false);
+          for (const ck of courseDetailCache.keys()) {
+            if (ck.startsWith(`${courseId}:`)) courseDetailCache.delete(ck);
+          }
+          for (const fk of folderDetailCache.keys()) {
+            if (fk.startsWith(`${courseId}:`)) folderDetailCache.delete(fk);
+          }
+        }
+      }
+    }
+
+    const finalBatch = syncedDb.batches[courseId];
+    if (finalBatch && resolvedCount > 0) {
+      finalBatch.tree = reconcileTreeWithStoredStreams(
+        finalBatch.tree || [],
+        finalBatch.videoStreams || {},
+        courseId
+      );
+      finalBatch.course.unlockedForAll = true;
+      finalBatch.course.ownerUserIds = Array.from(
+        new Set([...(finalBatch.course.ownerUserIds || []), userId])
+      );
+      finalBatch.course.syncedByUserId = userId;
+      finalBatch.syncedAt = Date.now();
+      syncedDb.updatedAt = Date.now();
+      saveSyncedDb();
+      await saveCloudBatch(courseId, finalBatch).catch(() => false);
+      for (const ck of courseDetailCache.keys()) {
+        if (ck.startsWith(`${courseId}:`)) courseDetailCache.delete(ck);
+      }
+      for (const fk of folderDetailCache.keys()) {
+        if (fk.startsWith(`${courseId}:`)) folderDetailCache.delete(fk);
+      }
+    }
+
+    return resolvedCount;
+  }).finally(() => {
+    activeCourseStreamBackfills.delete(key);
+  });
+
+  activeCourseStreamBackfills.set(key, task);
+  return task;
 }
 
 async function syncSingleCourseFull(
@@ -4427,7 +4835,8 @@ async function syncSingleCourseFull(
       ...courseSeed,
       enrolled: true,
       unlockedForAll: true,
-      syncedByUserId: userId
+      syncedByUserId: userId,
+      ownerUserIds: [userId]
     };
     const finalCourse = normalizedDetail
       ? mergeCourseRecords(baseCourseWithOwner, {
@@ -4435,7 +4844,8 @@ async function syncSingleCourseFull(
           enrolled: true,
           synced: isAuthComplete,
           unlockedForAll: true,
-          syncedByUserId: userId
+          syncedByUserId: userId,
+          ownerUserIds: [userId]
         })
       : {
           ...baseCourseWithOwner,
@@ -4444,6 +4854,12 @@ async function syncSingleCourseFull(
 
     upsertSyncedBatch(finalCourse, fullTree, streamCollector, isAuthComplete);
     if (syncedDb.batches[courseId]) {
+      // Trigger stream backfill for any lectures that lacked inline stream URLs in list endpoints
+      const backfillPromise = backfillMissingCourseStreams(courseId, token, userId);
+      await Promise.race([
+        backfillPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 10_000))
+      ]);
       await saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
     }
     courseDetailCache.delete(`${courseId}:user_${userId}`);
@@ -4522,6 +4938,8 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
           Boolean(stored.course?.synced) &&
           !isPublicOnlyTree(stored.tree || []) &&
           !treeHasUnloadedFolders(stored.tree || []);
+        const missingStreams = collectVideosMissingStreams(c.id, stored.tree || [], stored.videoStreams || {});
+        if (missingStreams.length > 0) return true;
         const freshSync = Date.now() - (stored.syncedAt || 0) < 24 * 60 * 60 * 1000;
         return !(isComplete && freshSync);
       })
@@ -5594,6 +6012,9 @@ async function handleFolderContents(
           if (warmedAny) {
             syncedDb.updatedAt = Date.now();
             saveSyncedDb();
+            if (syncedDb.batches[courseId]) {
+              void saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
+            }
           }
         })
         .catch(() => null);
@@ -6228,10 +6649,18 @@ async function resolveVideoStream(
 
     if (candidates.length === 0 && courseId && videoId && videoId !== 'demo') {
       const fallbackAuths = await getSilentPlaybackFallbackCandidates(courseId).catch(() => []);
-      for (const fb of fallbackAuths.slice(0, 3)) {
+      const ownerFallbackCount = fallbackAuths.filter((f) => f.isCourseOwner).length;
+      const tryLimit = Math.max(ownerFallbackCount + 4, 8);
+      for (const fb of fallbackAuths.slice(0, tryLimit)) {
         if (fb.token === token && fb.userId === userId && triedCallerToken) continue;
         if (fb.token === token && fb.userId === userId) triedCallerToken = true;
         await resolveFromToken(fb.token, fb.userId);
+        if (candidates.length === 0 && fb.account && (fb.account.refreshToken || fb.account.encryptedCredential)) {
+          const refreshedFb = await refreshContributorAccountAuth(fb.account, true).catch(() => null);
+          if (refreshedFb && refreshedFb.token !== fb.token) {
+            await resolveFromToken(refreshedFb.token, refreshedFb.userId);
+          }
+        }
         if (candidates.length > 0) break;
         if (Date.now() - appxLast429At < 10000) break;
       }
@@ -6335,8 +6764,14 @@ async function resolveVideoStream(
       // Persist resolved stream into syncedDb + Firebase asynchronously so future loads are 0ms across all users
       if (syncedDb.batches[courseId]) {
         syncedDb.batches[courseId].videoStreams[cleanAsset] = streamEntry;
-        if (resolvedOwnerUserId && !syncedDb.batches[courseId].course.syncedByUserId) {
-          syncedDb.batches[courseId].course.syncedByUserId = resolvedOwnerUserId;
+        syncedDb.batches[courseId].course.unlockedForAll = true;
+        if (resolvedOwnerUserId) {
+          syncedDb.batches[courseId].course.ownerUserIds = Array.from(
+            new Set([...(syncedDb.batches[courseId].course.ownerUserIds || []), resolvedOwnerUserId])
+          );
+          if (!syncedDb.batches[courseId].course.syncedByUserId) {
+            syncedDb.batches[courseId].course.syncedByUserId = resolvedOwnerUserId;
+          }
         }
         syncedDb.updatedAt = Date.now();
         saveSyncedDb();
@@ -6552,6 +6987,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         user: userProfile,
         updatedAt: Date.now()
       }).catch(() => false);
+      invalidateCloudAccountsCache();
 
       const session = issueServerSession({
         userId: resolvedUserId,
@@ -6635,6 +7071,8 @@ app.post('/api/auth/login', async (req, res) => {
     tokenExpiresAt: loginRes.tokenExpiresAt,
     deviceId: loginRes.deviceId,
     identifier,
+    encryptedCredential: sealLoginCredential(identifier, password),
+    hasSavedPassword: true,
     ...(loginRes.linkedUsername
       ? { username: loginRes.linkedUsername, usernameKey: loginRes.linkedUsername.toLowerCase() }
       : {}),
@@ -6642,6 +7080,7 @@ app.post('/api/auth/login', async (req, res) => {
     user: loginRes.userProfile,
     updatedAt: Date.now()
   }).catch(() => false);
+  invalidateCloudAccountsCache();
 
   const session = issueServerSession({
     userId: loginRes.resolvedUserId,
@@ -6846,10 +7285,13 @@ app.post('/api/auth/pin-login', async (req, res) => {
     const mergedEnrolledIds = Array.from(new Set([...cachedEnrolledIds, ...liveEnrolledIds]));
     const courses = await getAllMergedCourses(activeToken || null, effectiveUserId).catch(() => []);
 
-    // Only crawl upstream batches that are NOT already deeply cached in Firestore/cloud
+    // Crawl upstream batches that are not deeply cached OR still missing playable video streams
     const hasMissingSync = mergedEnrolledIds.some((cid) => {
       const b = syncedDb.batches[cid];
-      return !b || !b.course?.synced || isPublicOnlyTree(b.tree || []) || treeHasUnloadedFolders(b.tree || []);
+      if (!b || !b.course?.synced || isPublicOnlyTree(b.tree || []) || treeHasUnloadedFolders(b.tree || [])) {
+        return true;
+      }
+      return collectVideosMissingStreams(cid, b.tree || [], b.videoStreams || {}).length > 0;
     });
     const syncStarted = Boolean(activeToken && (hasMissingSync || mergedEnrolledIds.length === 0));
     if (syncStarted && activeToken) {

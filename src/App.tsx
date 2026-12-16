@@ -721,6 +721,7 @@ export default function App() {
           accountType: 'parmar',
           ...(userObj?.username ? { username: String(userObj.username) } : {})
         };
+        videoResolutionMemCache.clear();
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
         setIsAuthenticated(true);
@@ -801,6 +802,7 @@ export default function App() {
           accountType: 'parmar',
           ...(userObj?.username ? { username: String(userObj.username) } : {})
         };
+        videoResolutionMemCache.clear();
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
         setIsAuthenticated(true);
@@ -882,6 +884,7 @@ export default function App() {
           accountType: 'parmar',
           username: String(userObj.username || cleanUsername)
         };
+        videoResolutionMemCache.clear();
         saveStoredAuthSession(resolvedToken, user);
         setAuthToken(resolvedToken);
         setIsAuthenticated(true);
@@ -968,6 +971,7 @@ export default function App() {
   const clearAuthSessionState = useCallback(() => {
     syncPollSeqRef.current++;
     setSyncingBatches(false);
+    videoResolutionMemCache.clear();
     clearStoredAuthSession();
     setAuthToken(null);
     setIsAuthenticated(false);
@@ -2350,13 +2354,14 @@ export default function App() {
     }
   };
 
-  // Refresh open course curriculum (delta-only if already in IndexedDB) & retry locked video automatically after login
+  // Refresh open course curriculum (delta-only if already in IndexedDB) & retry locked/errored video automatically after login or batch sync
+  const prevSyncingBatchesRef = useRef<boolean>(false);
   useEffect(() => {
     if (!authToken) return;
     if (view === 'course' && selectedCourse && !loadingDetail) {
       void refreshOpenCourseDuringSync(authToken, currentUser?.userId, undefined, true);
     }
-    if (activeVideo?.requiresAuth && lastPlayedArgs) {
+    if ((activeVideo?.requiresAuth || activeVideo?.error) && lastPlayedArgs) {
       handlePlayVideo(
         lastPlayedArgs.video,
         lastPlayedArgs.chapterTitle,
@@ -2366,6 +2371,21 @@ export default function App() {
       );
     }
   }, [authToken, currentUser?.userId]);
+
+  useEffect(() => {
+    const wasSyncing = prevSyncingBatchesRef.current;
+    prevSyncingBatchesRef.current = syncingBatches;
+    if (wasSyncing && !syncingBatches && activeVideo?.error && lastPlayedArgs) {
+      videoResolutionMemCache.clear();
+      handlePlayVideo(
+        lastPlayedArgs.video,
+        lastPlayedArgs.chapterTitle,
+        lastPlayedArgs.index,
+        lastPlayedArgs.courseOverride,
+        true
+      );
+    }
+  }, [syncingBatches]);
 
   const handlePrevLecture = () => {
     if (hasPrev) {
