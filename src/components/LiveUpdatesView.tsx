@@ -54,7 +54,8 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
     async (
       existing: LiveClassItem[],
       prevTotal: number,
-      prevHasMore: boolean
+      prevHasMore: boolean,
+      forceRefresh = false
     ) => {
       try {
         const res = await fetch('/api/live-classes/delta', {
@@ -69,7 +70,8 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
             prevTotal,
             headId: existing[0]?.id || existing[0]?.asset || '',
             fullyLoaded: !prevHasMore,
-            limit: 20
+            limit: 20,
+            ...(forceRefresh ? { forceRefresh: true } : {})
           }),
           signal: AbortSignal.timeout(15000)
         });
@@ -140,7 +142,7 @@ export const LiveClassesView: React.FC<LiveClassesViewProps> = ({
         setTotalClasses(cached.total);
         setHasMore(cached.hasMore);
         setLoading(false);
-        await fetchDeltaLiveClasses(cached.classes, cached.total, cached.hasMore);
+        await fetchDeltaLiveClasses(cached.classes, cached.total, cached.hasMore, isRefresh);
         return;
       }
       if (!isRefresh || !cached || cached.classes.length === 0) {
@@ -417,14 +419,14 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
   const [tab, setTab] = useState<'ca' | 'magazines' | 'notices'>('ca');
   const [query, setQuery] = useState<string>('');
 
-  const fetchUpdates = useCallback(async () => {
+  const fetchUpdates = useCallback(async (forceRefresh = false) => {
     setLoading(true);
     setError('');
     try {
-      const res = await fetch('/api/daily-updates', {
+      const res = await fetch(forceRefresh ? '/api/daily-updates?refresh=1' : '/api/daily-updates', {
         credentials: 'include',
         headers: authHeaders,
-        signal: AbortSignal.timeout(15000)
+        signal: AbortSignal.timeout(20000)
       });
       if (!res.ok) {
         setError('Unable to load daily updates & magazines right now.');
@@ -440,7 +442,7 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
   }, [authHeaders]);
 
   useEffect(() => {
-    fetchUpdates();
+    void fetchUpdates(false);
   }, [fetchUpdates]);
 
   const currentAffairs = data?.currentAffairs || [];
@@ -491,7 +493,7 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
         </div>
 
         <button
-          onClick={fetchUpdates}
+          onClick={() => void fetchUpdates(true)}
           disabled={loading}
           className="min-h-[38px] px-3.5 rounded-xl bg-[#0d0d10] hover:bg-zinc-900 border border-white/10 text-zinc-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
         >
@@ -557,7 +559,7 @@ export const DailyUpdatesView: React.FC<DailyUpdatesViewProps> = ({
             <span>{error}</span>
           </div>
           <button
-            onClick={fetchUpdates}
+            onClick={() => void fetchUpdates(true)}
             className="px-3 py-1.5 rounded-xl bg-white text-black font-semibold text-xs cursor-pointer"
           >
             Retry

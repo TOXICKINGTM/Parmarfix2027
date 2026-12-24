@@ -376,7 +376,7 @@ export default function App() {
               ...buildAuthHeaders(token, userId),
               'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ ...deltaReq, limit: 20 })
+            body: JSON.stringify({ ...deltaReq, limit: 20, ...(force ? { forceCheck: true } : {}) })
           });
           if (!deltaRes.ok) return;
           const deltaPayload = await deltaRes.json().catch(() => null);
@@ -431,7 +431,7 @@ export default function App() {
   );
 
   const syncEnrolledBatchesAfterLogin = useCallback(
-    async (token: string, userId?: string, pollOnly = false) => {
+    async (token: string, userId?: string, pollOnly = false, forceFull = false) => {
       const seq = ++syncPollSeqRef.current;
       setSyncingBatches(true);
       setSyncStatusText('Syncing all purchased batch folders, videos & PDFs...');
@@ -462,7 +462,7 @@ export default function App() {
         let shouldPoll = pollOnly;
 
         if (!pollOnly) {
-          const res = await fetch('/api/sync-batches', {
+          const res = await fetch(forceFull ? '/api/sync-batches?force=1' : '/api/sync-batches', {
             method: 'POST',
             credentials: 'include',
             headers: buildAuthHeaders(token, userId),
@@ -2091,28 +2091,41 @@ export default function App() {
       const reqPromise = (async () => {
         const headers = buildAuthHeaders(authToken, currentUser?.userId);
         const refreshQuery = forceRefresh ? '&refresh=1' : '';
-        const controller = new AbortController();
-        const timer = window.setTimeout(() => controller.abort(), 14000);
-        try {
-          const res = await fetch(
-            `/api/video?asset=${encodeURIComponent(asset)}&title=${encodeURIComponent(title)}${refreshQuery}`,
-            { credentials: 'include', headers, signal: controller.signal }
-          );
-          const data = await res.json().catch(() => ({}));
-          const resolvedUrl = data?.embed_url || data?.video_url || '';
-          if (res.ok && resolvedUrl) {
-            videoResolutionMemCache.set(asset, {
-              resolvedUrl,
-              fallbackUrls: Array.isArray(data?.fallback_urls) ? data.fallback_urls : [],
-              streamType: data.stream_type,
-              requiresAuth: Boolean(data?.requiresUpstreamAuth),
-              expiresAt: Date.now() + 10 * 60 * 1000
+        const url = `/api/video?asset=${encodeURIComponent(asset)}&title=${encodeURIComponent(title)}${refreshQuery}`;
+
+        let lastError: any = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const controller = new AbortController();
+          const timer = window.setTimeout(() => controller.abort(), 25000);
+          try {
+            const res = await fetch(url, {
+              credentials: 'include',
+              headers,
+              signal: controller.signal
             });
+            const data = await res.json().catch(() => ({}));
+            const resolvedUrl = data?.embed_url || data?.video_url || '';
+            if (res.ok && resolvedUrl) {
+              videoResolutionMemCache.set(asset, {
+                resolvedUrl,
+                fallbackUrls: Array.isArray(data?.fallback_urls) ? data.fallback_urls : [],
+                streamType: data.stream_type,
+                requiresAuth: Boolean(data?.requiresUpstreamAuth),
+                expiresAt: Date.now() + 10 * 60 * 1000
+              });
+            }
+            return { ok: res.ok, status: res.status, data };
+          } catch (err: any) {
+            lastError = err;
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 600));
+              continue;
+            }
+          } finally {
+            window.clearTimeout(timer);
           }
-          return { ok: res.ok, status: res.status, data };
-        } finally {
-          window.clearTimeout(timer);
         }
+        throw lastError || new Error('Stream resolution failed');
       })().finally(() => {
         inflightVideoFetches.delete(inflightKey);
       });
@@ -2327,7 +2340,8 @@ export default function App() {
           requiresAuth: Boolean(data?.requiresAuth || status === 401)
         });
       }
-    } catch {
+    } catch (err: any) {
+      const isTimeout = err?.name === 'AbortError';
       setActiveVideo({
         assetId: video.asset,
         title: video.title,
@@ -2336,7 +2350,9 @@ export default function App() {
         loading: false,
         videoUrl: '',
         embedUrl: '',
-        error: 'Network error while resolving lecture stream. Please check your connection and retry.',
+        error: isTimeout
+          ? 'Stream server took too long to respond. Please retry, or sign in with the purchased Parmar account if this is a new lecture.'
+          : 'Network error while resolving lecture stream. Please check your connection and retry.',
         requiresAuth: false
       });
     }
@@ -2696,7 +2712,7 @@ export default function App() {
                     <button
                       onClick={() => {
                         if (authToken && !syncingBatches) {
-                          syncEnrolledBatchesAfterLogin(authToken, currentUser.userId);
+                          syncEnrolledBatchesAfterLogin(authToken, currentUser.userId, false, true);
                         }
                       }}
                       disabled={syncingBatches}

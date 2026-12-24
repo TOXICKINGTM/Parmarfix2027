@@ -23,6 +23,16 @@ import {
   saveCloudBatch,
   loadAllCloudBatches,
   loadSingleCloudBatch,
+  saveCloudCatalog,
+  loadCloudCatalog,
+  saveCloudLiveClasses,
+  loadCloudLiveClasses,
+  saveCloudDailyUpdates,
+  loadCloudDailyUpdates,
+  saveCloudExtraStream,
+  loadAllCloudExtraStreams,
+  saveCloudPdfMetaPatch,
+  loadCloudPdfMeta,
   normalizePinUsername,
   isValidPinInput,
   verifyPinConstantTime,
@@ -34,12 +44,14 @@ import {
   STUDY_KEY_VERIFY_URL,
   isValidStudyKey
 } from './server/studyKeys';
+import { installAntiAiProxyShield } from './server/antiAiProxyShield';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
 app.set('trust proxy', 1);
+installAntiAiProxyShield(app);
 const PORT = 3000;
 
 const PARMAR_API_BASE = 'https://parmaracademyapi.classx.co.in';
@@ -384,7 +396,15 @@ interface StoredBatchRecord {
   tree: any[];
   videoStreams: Record<string, StoredVideoStream>;
   syncedAt: number;
+  treeSyncedAt?: number;
 }
+
+const COURSE_TREE_CHECK_TTL_MS = 30 * 60 * 1000;
+const FOLDER_LIVE_CHECK_TTL_MS = 10 * 60 * 1000;
+const DAILY_BATCH_MAX_STALE_MS = 3 * 60 * 60 * 1000;
+const DAILY_AUTO_SYNC_INTERVAL_MS = 3 * 60 * 60 * 1000;
+const DAILY_UPDATES_AUTO_REFRESH_MS = 45 * 60 * 1000;
+const folderLiveCheckAt = new Map<string, number>();
 
 interface SyncedDatabase {
   updatedAt: number;
@@ -453,6 +473,32 @@ const liveClassesCache = {
 const dailyUpdatesCache = {
   value: null as CacheEntry<any> | null
 };
+const extraStreamsStore: Record<string, StoredVideoStream> = {};
+const persistedLiveClassesFallback: { classes: any[]; updatedAt: number } = {
+  classes: [],
+  updatedAt: 0
+};
+const persistedDailyUpdatesFallback: { data: any | null; updatedAt: number } = {
+  data: null,
+  updatedAt: 0
+};
+const pendingPdfMetaPatch = new Map<string, { url: string; version: string; key: string }>();
+let pdfMetaFlushTimer: NodeJS.Timeout | null = null;
+function queuePdfMetaPersist(url: string, version: string, key: string): void {
+  const hashKey = crypto.createHash('sha256').update(url).digest('hex').slice(0, 32);
+  pendingPdfMetaPatch.set(hashKey, { url, version, key });
+  if (pdfMetaFlushTimer) return;
+  pdfMetaFlushTimer = setTimeout(() => {
+    pdfMetaFlushTimer = null;
+    if (pendingPdfMetaPatch.size === 0) return;
+    const patch: Record<string, { url: string; version: string; key: string }> = {};
+    for (const [k, v] of pendingPdfMetaPatch.entries()) {
+      patch[k] = v;
+    }
+    pendingPdfMetaPatch.clear();
+    void saveCloudPdfMetaPatch(patch).catch(() => false);
+  }, 1500);
+}
 const sessionStore = new Map<string, ServerAuthSession>();
 
 function reconcileTreeWithStoredStreams(
@@ -808,9 +854,25 @@ async function hydrateSyncedDbFromCloud(force = false): Promise<void> {
 
   cloudHydrationPromise = (async () => {
     try {
-      const cloudBatches = await loadAllCloudBatches();
+      const [
+        cloudBatches,
+        cloudCatalog,
+        cloudLive,
+        cloudDaily,
+        cloudExtraStreams,
+        cloudPdfMeta
+      ] = await Promise.all([
+        loadAllCloudBatches().catch(() => ({} as Record<string, any>)),
+        loadCloudCatalog().catch(() => null),
+        loadCloudLiveClasses().catch(() => null),
+        loadCloudDailyUpdates().catch(() => null),
+        loadAllCloudExtraStreams().catch(() => ({} as Record<string, any>)),
+        loadCloudPdfMeta().catch(() => [] as Array<{ url: string; version: string; key: string }>)
+      ]);
       let changed = false;
 
+      // 1. Hydrate all batches, photos, trees & video stream links (ALWAYS union streams & preserve photos!)
+      const batchesToPushBack: Array<[string, StoredBatchRecord]> = [];
       for (const [cid, cloudRecord] of Object.entries(cloudBatches)) {
         const local = syncedDb.batches[cid];
         const reconciledCloudTree = reconcileTreeWithStoredStreams(
@@ -828,32 +890,46 @@ async function hydrateSyncedDbFromCloud(force = false): Promise<void> {
             course: { ...cloudRecord.course, synced: cloudIsFullySynced },
             tree: reconciledCloudTree,
             videoStreams: cloudRecord.videoStreams || {},
-            syncedAt: cloudRecord.syncedAt || Date.now()
+            syncedAt: cloudRecord.syncedAt || Date.now(),
+            ...(Number(cloudRecord.treeSyncedAt) > 0 ? { treeSyncedAt: Number(cloudRecord.treeSyncedAt) } : {})
           };
           changed = true;
-        } else if (
-          (cloudRecord.syncedAt > (local.syncedAt || 0) &&
-            (reconciledCloudTree.length > 0 || Object.keys(cloudRecord.videoStreams || {}).length > 0)) ||
-          (reconciledCloudTree.length > local.tree.length && !treeHasUnloadedFolders(reconciledCloudTree))
-        ) {
+        } else {
+          const localStreamCount = Object.keys(local.videoStreams || {}).length;
+          const cloudStreamCount = Object.keys(cloudRecord.videoStreams || {}).length;
           const mergedStreams = { ...(local.videoStreams || {}), ...(cloudRecord.videoStreams || {}) };
-          const mergedTree = reconcileTreeWithStoredStreams(
-            mergeCourseTrees(reconciledCloudTree, local.tree || []),
-            mergedStreams,
-            cid
-          );
-          const mergedCourse = mergeCourseRecords(local.course, cloudRecord.course);
-          mergedCourse.synced =
-            (Boolean(local.course?.synced) || cloudIsFullySynced) &&
-            !isPublicOnlyTree(mergedTree) &&
-            !treeHasUnloadedFolders(mergedTree);
-          syncedDb.batches[cid] = {
-            course: mergedCourse,
-            tree: mergedTree,
-            videoStreams: mergedStreams,
-            syncedAt: Math.max(local.syncedAt || 0, cloudRecord.syncedAt || 0)
-          };
-          changed = true;
+          const mergedStreamCount = Object.keys(mergedStreams).length;
+          const localNeedsCloudData =
+            mergedStreamCount > localStreamCount ||
+            (cloudRecord.syncedAt > (local.syncedAt || 0) &&
+              (reconciledCloudTree.length > 0 || cloudStreamCount > 0)) ||
+            (reconciledCloudTree.length > local.tree.length && !treeHasUnloadedFolders(reconciledCloudTree)) ||
+            (!local.course?.thumbnail && Boolean(cloudRecord.course?.thumbnail)) ||
+            (!local.course?.examLogo && Boolean(cloudRecord.course?.examLogo));
+
+          if (localNeedsCloudData) {
+            const mergedTree = reconcileTreeWithStoredStreams(
+              mergeCourseTrees(reconciledCloudTree, local.tree || []),
+              mergedStreams,
+              cid
+            );
+            const mergedCourse = mergeCourseRecords(local.course, cloudRecord.course);
+            mergedCourse.synced =
+              (Boolean(local.course?.synced) || cloudIsFullySynced) &&
+              !isPublicOnlyTree(mergedTree) &&
+              !treeHasUnloadedFolders(mergedTree);
+            syncedDb.batches[cid] = {
+              course: mergedCourse,
+              tree: mergedTree,
+              videoStreams: mergedStreams,
+              syncedAt: Math.max(local.syncedAt || 0, cloudRecord.syncedAt || 0)
+            };
+            changed = true;
+          }
+
+          if (mergedStreamCount > cloudStreamCount) {
+            batchesToPushBack.push([cid, syncedDb.batches[cid]]);
+          }
         }
       }
 
@@ -862,13 +938,91 @@ async function hydrateSyncedDbFromCloud(force = false): Promise<void> {
         saveSyncedDb();
       }
 
-      // Seed any already-synced local batches not yet present in Firebase so first deploy has them in cloud too
-      const missingInCloud = Object.entries(syncedDb.batches).filter(
-        ([cid, rec]) => !cloudBatches[cid] && (rec.tree?.length > 0 || Object.keys(rec.videoStreams || {}).length > 0)
-      );
-      for (const [cid, rec] of missingInCloud) {
-        await saveCloudBatch(cid, rec).catch(() => false);
+      // Seed any already-synced local batches missing or newer than Firebase
+      for (const [cid, rec] of Object.entries(syncedDb.batches)) {
+        if (!cloudBatches[cid] && (rec.tree?.length > 0 || Object.keys(rec.videoStreams || {}).length > 0)) {
+          batchesToPushBack.push([cid, rec]);
+        }
       }
+      for (const [cid, rec] of batchesToPushBack) {
+        void saveCloudBatch(cid, rec).catch(() => false);
+      }
+
+      // 2. Hydrate public course catalog (all batch photos, exam logos & titles)
+      if (cloudCatalog && cloudCatalog.courses.length > 0) {
+        const mergedMap = new Map<string, NormalizedCourse>();
+        for (const c of [...lastKnownPublicCourses, ...cloudCatalog.courses]) {
+          if (!c?.id) continue;
+          const prev = mergedMap.get(c.id);
+          mergedMap.set(c.id, prev ? mergeCourseRecords(prev, c) : c);
+        }
+        lastKnownPublicCourses = Array.from(mergedMap.values());
+        if (!publicCoursesCache.value?.data?.length) {
+          publicCoursesCache.value = {
+            data: lastKnownPublicCourses,
+            expiresAt: Date.now() + 2 * 60 * 1000
+          };
+        }
+      } else if (lastKnownPublicCourses.length > 0) {
+        void saveCloudCatalog(lastKnownPublicCourses).catch(() => false);
+      }
+
+      // 3. Hydrate permanently saved live classes
+      if (cloudLive && cloudLive.classes.length > 0) {
+        persistedLiveClassesFallback.classes = cloudLive.classes;
+        persistedLiveClassesFallback.updatedAt = cloudLive.updatedAt;
+        if (!liveClassesCache.value?.data?.classes?.length) {
+          liveClassesCache.value = {
+            data: { status: 'success', total: cloudLive.classes.length, classes: cloudLive.classes },
+            expiresAt: Date.now() + 90 * 1000
+          };
+        }
+      }
+
+      // 4. Hydrate permanently saved daily updates (Current Affairs & Magazines with photos + PDF links)
+      if (cloudDaily) {
+        const dailyPayload = {
+          status: 'success',
+          currentAffairs: cloudDaily.currentAffairs,
+          magazines: cloudDaily.magazines,
+          notices: cloudDaily.notices
+        };
+        persistedDailyUpdatesFallback.data = dailyPayload;
+        persistedDailyUpdatesFallback.updatedAt = cloudDaily.updatedAt;
+        if (!dailyUpdatesCache.value?.data) {
+          dailyUpdatesCache.value = {
+            data: dailyPayload,
+            expiresAt: Date.now() + 2 * 60 * 1000
+          };
+        }
+      }
+
+      // 5. Hydrate extra resolved video streams (live classes / non-stored batches)
+      for (const [assetKey, sEntry] of Object.entries(cloudExtraStreams)) {
+        if (!assetKey || !sEntry) continue;
+        extraStreamsStore[assetKey] = sEntry as StoredVideoStream;
+        if (!videoStreamCache.has(assetKey)) {
+          videoStreamCache.set(assetKey, {
+            ...(sEntry as StoredVideoStream),
+            expiresAt: Date.now() + 30 * 60 * 1000
+          });
+        }
+      }
+
+      // 6. Hydrate server-side-only PDF encryption metadata
+      for (const meta of cloudPdfMeta) {
+        encryptedPdfMetaMap.set(meta.url, { version: meta.version as '1' | '2', key: meta.key });
+        try {
+          const u = new URL(meta.url);
+          encryptedPdfMetaMap.set(`${u.hostname}${u.pathname}`, { version: meta.version as '1' | '2', key: meta.key });
+          encryptedPdfMetaMap.set(u.pathname, { version: meta.version as '1' | '2', key: meta.key });
+        } catch {
+          // ignore
+        }
+      }
+
+      // Rebuild in-memory PDF/video opaque refs across every hydrated source
+      hydrateRefsFromStoredState();
 
       cloudHydratedOnce = true;
     } catch {
@@ -1673,6 +1827,8 @@ async function performParmarPasswordLogin(
       ok: false;
       status: number;
       error: string;
+      invalidCreds?: boolean;
+      deviceBlocked?: boolean;
     }
 > {
   const cleanIdentifier = identifier.trim();
@@ -1744,10 +1900,15 @@ async function performParmarPasswordLogin(
       };
     }
 
+    const errMsg = String(json?.message || json?.msg || 'Invalid Parmar Academy login credentials.');
+    const deviceBlocked = /too many devices|blocked for 24|account has been blocked/i.test(errMsg);
+    const invalidCreds = /invalid login|invalid credential|wrong password|incorrect password/i.test(errMsg);
     return {
       ok: false,
-      status: 401,
-      error: json?.message || json?.msg || 'Invalid Parmar Academy login credentials.'
+      status: deviceBlocked ? 429 : 401,
+      error: errMsg,
+      invalidCreds,
+      deviceBlocked
     };
   } catch (err: any) {
     return {
@@ -2016,6 +2177,9 @@ function isUserLikelyCourseOwner(userId: string | null | undefined, courseId: st
   return false;
 }
 
+const contributorReauthBlockedUntil = new Map<string, number>();
+const contributorReauthReason = new Map<string, 'invalidCreds' | 'deviceBlocked'>();
+
 async function refreshContributorAccountAuth(
   acc: PersistedAccountRecord,
   forceAttempt = false
@@ -2023,8 +2187,14 @@ async function refreshContributorAccountAuth(
   const uid = String(acc.upstreamUserId || '').trim();
   if (!uid) return null;
 
+  // Respect hard cooldowns when Parmar rejected saved credentials or flagged too many devices
+  const blockedUntil = contributorReauthBlockedUntil.get(uid) || 0;
+  if (Date.now() < blockedUntil) {
+    return null;
+  }
+
   const lastTry = lastContributorReauthAttempt.get(uid) || 0;
-  if (!forceAttempt && Date.now() - lastTry < 2 * 60 * 1000) {
+  if (!forceAttempt && Date.now() - lastTry < 5 * 60 * 1000) {
     return acc.upstreamToken && !isJwtExpired(acc.upstreamToken)
       ? { token: acc.upstreamToken, userId: uid }
       : null;
@@ -2056,6 +2226,8 @@ async function refreshContributorAccountAuth(
         const { upstreamToken: newToken, refreshToken: newRefresh, tokenExpiresAt } =
           extractUpstreamTokensFromPayload(json);
         if (newToken && newToken !== acc.upstreamToken && !isJwtExpired(newToken)) {
+          contributorReauthBlockedUntil.delete(uid);
+          contributorReauthReason.delete(uid);
           await saveCloudAccountTokens({
             ...acc,
             upstreamUserId: uid,
@@ -2077,6 +2249,8 @@ async function refreshContributorAccountAuth(
   if (creds) {
     const relogin = await performParmarPasswordLogin(creds.identifier, creds.password, acc.deviceId).catch(() => null);
     if (relogin && relogin.ok && relogin.upstreamToken) {
+      contributorReauthBlockedUntil.delete(uid);
+      contributorReauthReason.delete(uid);
       await saveCloudAccountTokens({
         ...acc,
         upstreamUserId: relogin.resolvedUserId || uid,
@@ -2089,6 +2263,17 @@ async function refreshContributorAccountAuth(
         updatedAt: Date.now()
       }).catch(() => false);
       return { token: relogin.upstreamToken, userId: relogin.resolvedUserId || uid };
+    }
+    if (relogin && !relogin.ok) {
+      if (relogin.deviceBlocked) {
+        // Stop hitting /post/userLogin for 6 hours so Parmar lifts the device lock
+        contributorReauthBlockedUntil.set(uid, Date.now() + 6 * 60 * 60 * 1000);
+        contributorReauthReason.set(uid, 'deviceBlocked');
+      } else if (relogin.invalidCreds) {
+        // Saved password changed or revoked — back off 30 min to avoid spamming Parmar
+        contributorReauthBlockedUntil.set(uid, Date.now() + 30 * 60 * 1000);
+        contributorReauthReason.set(uid, 'invalidCreds');
+      }
     }
   }
 
@@ -2376,6 +2561,8 @@ function registerEncryptedPdfMeta(url: string | undefined, versionRaw: unknown, 
   const rawKey = String(keyRaw || '').trim();
   const decKey = rawKey ? decryptAppxField(rawKey) || rawKey : '';
   if ((ver === '1' || ver === '2') && decKey) {
+    const existingMeta = encryptedPdfMetaMap.get(url);
+    const isNew = !existingMeta || existingMeta.version !== ver || existingMeta.key !== decKey;
     encryptedPdfMetaMap.set(url, { version: ver, key: decKey });
     try {
       const u = new URL(url);
@@ -2383,6 +2570,9 @@ function registerEncryptedPdfMeta(url: string | undefined, versionRaw: unknown, 
       encryptedPdfMetaMap.set(u.pathname, { version: ver, key: decKey });
     } catch {
       // ignore
+    }
+    if (isNew) {
+      queuePdfMetaPersist(url, ver, decKey);
     }
   }
 }
@@ -2611,6 +2801,14 @@ function extractCandidatesFromAppxItem(item: any): ResolvedStreamCandidate[] {
     }
   }
 
+  if (Array.isArray(item?.links)) {
+    for (const lk of item.links) {
+      const q = String(lk?.quality || lk?.bitrate || 'Stream');
+      pushRaw(lk?.path || lk?.url || lk?.link, q);
+      pushRaw(lk?.backup_url, `${q}-b1`);
+    }
+  }
+
   pushRaw(item?.hls_stream_url, 'HLS');
   pushRaw(item?.recording_hls, 'Recording');
   pushRaw(item?.recording_url, 'Recording');
@@ -2621,6 +2819,10 @@ function extractCandidatesFromAppxItem(item: any): ResolvedStreamCandidate[] {
   pushRaw(item?.video_url, 'Video');
   pushRaw(item?.live_url, 'Live');
   pushRaw(item?.download_link, 'Download');
+  pushRaw(item?.download_url_higher_version, 'HD');
+  pushRaw(item?.download_url_lower_version, 'SD');
+  pushRaw(item?.video_player_url, 'Player');
+  pushRaw(item?.video_player_lower_url, 'Player-SD');
   pushRaw(item?.file_link, 'Primary');
   pushRaw(item?.download_link2, 'Alt');
   pushRaw(item?.youtube_url, 'YouTube', true);
@@ -2955,29 +3157,49 @@ function upsertSyncedBatch(
   course: NormalizedCourse,
   tree: any[],
   streamMap: Record<string, StoredVideoStream>,
-  markFullySynced = false
-): void {
+  markFullySynced = false,
+  markTreeSynced = false
+): boolean {
   const existing = syncedDb.batches[course.id];
   const mergedStreams: Record<string, StoredVideoStream> = {
     ...(existing?.videoStreams || {})
   };
+  let streamsChanged = false;
+
   for (const [assetKey, streamEntry] of Object.entries(streamMap)) {
     const cleanIncoming = sanitizeStreamCandidates(streamEntry.candidates);
     const prev = mergedStreams[assetKey];
     if (!prev) {
+      // Never pollute permanent batch stream map with empty-candidate placeholders
+      if (cleanIncoming.length === 0) continue;
       mergedStreams[assetKey] = { ...streamEntry, candidates: cleanIncoming };
+      streamsChanged = true;
     } else {
       const cleanPrev = sanitizeStreamCandidates(prev.candidates);
-      const combined = streamEntry.resolvedFromDetails && !prev.resolvedFromDetails
-        ? sanitizeStreamCandidates([...cleanIncoming, ...cleanPrev])
-        : sanitizeStreamCandidates([...cleanPrev, ...cleanIncoming]);
+      // Strictly add-only: never overwrite existing valid streams with empty incoming entries
+      if (cleanIncoming.length === 0 && cleanPrev.length > 0) continue;
+      const prevStillValid = cleanPrev.length > 0 && !hasExpiredOrEphemeralPrimary(cleanPrev, prev.updatedAt);
+      const prevUrlSet = new Set(cleanPrev.map((c) => c.url));
+      const addedUrls = cleanIncoming.filter((c) => !prevUrlSet.has(c.url));
+      if (addedUrls.length === 0 && !streamEntry.thumbnail && !streamEntry.duration) {
+        continue;
+      }
+      const combined = prevStillValid
+        ? sanitizeStreamCandidates([...cleanPrev, ...addedUrls])
+        : streamEntry.resolvedFromDetails && !prev.resolvedFromDetails && cleanIncoming.length > 0
+          ? sanitizeStreamCandidates([...cleanIncoming, ...cleanPrev])
+          : sanitizeStreamCandidates([...cleanPrev, ...cleanIncoming]);
+      if (combined.length === 0) continue;
+      if (addedUrls.length > 0 || cleanPrev.length === 0) {
+        streamsChanged = true;
+      }
       mergedStreams[assetKey] = {
         title: streamEntry.title || prev.title,
         ytFlag: streamEntry.ytFlag ?? prev.ytFlag,
         candidates: combined,
-        updatedAt: Date.now(),
+        updatedAt: addedUrls.length > 0 || cleanPrev.length === 0 ? Date.now() : prev.updatedAt,
         resolvedFromDetails: Boolean(streamEntry.resolvedFromDetails || prev.resolvedFromDetails),
-        cookieHeader: streamEntry.cookieHeader || prev.cookieHeader,
+        cookieHeader: prevStillValid ? prev.cookieHeader || streamEntry.cookieHeader : streamEntry.cookieHeader || prev.cookieHeader,
         freeFlag: streamEntry.freeFlag ?? prev.freeFlag,
         ...(streamEntry.thumbnail || prev.thumbnail ? { thumbnail: streamEntry.thumbnail || prev.thumbnail } : {}),
         ...(streamEntry.duration || prev.duration ? { duration: streamEntry.duration || prev.duration } : {}),
@@ -2988,9 +3210,21 @@ function upsertSyncedBatch(
     }
   }
 
+  const prevStats = existing ? computeTreeStats(existing.tree || []) : { folders: 0, videos: 0, pdfs: 0, tests: 0 };
   const rawMergedTree = existing ? mergeCourseTrees(tree, existing.tree) : tree;
   const mergedTree = reconcileTreeWithStoredStreams(rawMergedTree, mergedStreams, course.id);
   const stats = computeTreeStats(mergedTree);
+  const treeGrew =
+    !existing ||
+    stats.folders > prevStats.folders ||
+    stats.videos > prevStats.videos ||
+    stats.pdfs > prevStats.pdfs ||
+    stats.tests > prevStats.tests;
+
+  // Skip unnecessary disk/Firebase rewrites when nothing genuinely new arrived
+  if (existing && !streamsChanged && !treeGrew && !markFullySynced && !markTreeSynced) {
+    return false;
+  }
 
   const hasContent = mergedTree.length > 0 || Object.keys(mergedStreams).length > 0;
   const treeComplete = !isPublicOnlyTree(mergedTree) && !treeHasUnloadedFolders(mergedTree);
@@ -3006,13 +3240,19 @@ function upsertSyncedBatch(
     unlockedForAll: Boolean(existing?.course.unlockedForAll || hasContent)
   };
 
+  const now = Date.now();
   syncedDb.batches[course.id] = {
     course: mergedCourse,
     tree: mergedTree,
     videoStreams: mergedStreams,
-    syncedAt: Date.now()
+    syncedAt: streamsChanged || treeGrew || !existing ? now : existing.syncedAt || now,
+    ...(markTreeSynced
+      ? { treeSyncedAt: now }
+      : existing?.treeSyncedAt
+        ? { treeSyncedAt: existing.treeSyncedAt }
+        : {})
   };
-  syncedDb.updatedAt = Date.now();
+  syncedDb.updatedAt = now;
   saveSyncedDb();
 
   // Persist synced batch curriculum & stream map in Firebase for instant cross-domain loading
@@ -3021,16 +3261,19 @@ function upsertSyncedBatch(
   }
 
   // Invalidate stale public/user caches for this batch so all users see updated tree immediately
-  for (const key of courseDetailCache.keys()) {
-    if (key.startsWith(`${course.id}:`)) {
-      courseDetailCache.delete(key);
+  if (streamsChanged || treeGrew || markFullySynced) {
+    for (const key of courseDetailCache.keys()) {
+      if (key.startsWith(`${course.id}:`)) {
+        courseDetailCache.delete(key);
+      }
+    }
+    for (const key of folderDetailCache.keys()) {
+      if (key.startsWith(`${course.id}:`)) {
+        folderDetailCache.delete(key);
+      }
     }
   }
-  for (const key of folderDetailCache.keys()) {
-    if (key.startsWith(`${course.id}:`)) {
-      folderDetailCache.delete(key);
-    }
-  }
+  return streamsChanged || treeGrew;
 }
 
 const MAX_CONCURRENT_APPX = 6;
@@ -3332,16 +3575,28 @@ async function getPublicParmarCourses(): Promise<NormalizedCourse[]> {
 
   const list = Array.from(map.values());
   if (list.length > 0) {
-    lastKnownPublicCourses = list;
+    // Merge with previously saved catalog so photos/thumbnails & discontinued batches never vanish on re-host
+    const mergedMap = new Map<string, NormalizedCourse>();
+    for (const oldCourse of lastKnownPublicCourses) {
+      if (oldCourse?.id) mergedMap.set(oldCourse.id, oldCourse);
+    }
+    for (const newCourse of list) {
+      const prev = mergedMap.get(newCourse.id);
+      mergedMap.set(newCourse.id, prev ? mergeCourseRecords(prev, newCourse) : newCourse);
+    }
+    const mergedList = Array.from(mergedMap.values());
+    lastKnownPublicCourses = mergedList;
     publicCoursesCache.value = {
-      data: list,
+      data: mergedList,
       expiresAt: Date.now() + 5 * 60 * 1000
     };
     try {
       if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-      fs.writeFileSync(PUBLIC_CATALOG_CACHE_PATH, JSON.stringify(list), 'utf-8');
+      fs.writeFileSync(PUBLIC_CATALOG_CACHE_PATH, JSON.stringify(mergedList), 'utf-8');
     } catch {}
-    return list;
+    // Save updated catalog (all batch photos/logos/titles) permanently in Firebase
+    void saveCloudCatalog(mergedList).catch(() => false);
+    return mergedList;
   }
 
   if (publicCoursesCache.value?.data?.length) {
@@ -4542,7 +4797,8 @@ async function fetchAndRegisterEnrolledCourses(
       course: mergedCourse,
       tree: existing?.tree || [],
       videoStreams: existing?.videoStreams || {},
-      syncedAt: existing?.syncedAt || Date.now()
+      syncedAt: existing?.syncedAt || Date.now(),
+      ...(existing?.treeSyncedAt ? { treeSyncedAt: existing.treeSyncedAt } : {})
     };
     updatedIds.push(c.id);
   }
@@ -4555,6 +4811,16 @@ async function fetchAndRegisterEnrolledCourses(
         syncedDb.batches[cid] ? saveCloudBatch(cid, syncedDb.batches[cid]) : Promise.resolve(false)
       )
     );
+    // Keep parmar_accounts.enrolledBatchIds additively updated in Firebase
+    getCloudAccountByUserId(userId)
+      .then((acc) => {
+        if (!acc) return;
+        const nextEnrolled = Array.from(new Set([...(acc.enrolledBatchIds || []), ...updatedIds]));
+        if (nextEnrolled.length > (acc.enrolledBatchIds || []).length) {
+          return saveCloudAccountTokens({ ...acc, enrolledBatchIds: nextEnrolled, updatedAt: Date.now() });
+        }
+      })
+      .catch(() => false);
     for (const cid of updatedIds) {
       for (const key of courseDetailCache.keys()) {
         if (key.startsWith(`${cid}:`)) {
@@ -4852,15 +5118,17 @@ async function syncSingleCourseFull(
           synced: isAuthComplete
         };
 
-    upsertSyncedBatch(finalCourse, fullTree, streamCollector, isAuthComplete);
+    upsertSyncedBatch(finalCourse, fullTree, streamCollector, isAuthComplete, authCurriculum.tree.length > 0);
     if (syncedDb.batches[courseId]) {
       // Trigger stream backfill for any lectures that lacked inline stream URLs in list endpoints
       const backfillPromise = backfillMissingCourseStreams(courseId, token, userId);
-      await Promise.race([
+      const backfilled = await Promise.race([
         backfillPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 10_000))
+        new Promise<number>((resolve) => setTimeout(() => resolve(0), 10_000))
       ]);
-      await saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
+      if (backfilled > 0) {
+        await saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
+      }
     }
     courseDetailCache.delete(`${courseId}:user_${userId}`);
     courseDetailCache.delete(`${courseId}:public`);
@@ -4891,7 +5159,11 @@ const activeUserSyncs = new Map<
   Promise<{ syncedCount: number; syncedBatchIds: string[]; totalStoredBatches: number }>
 >();
 
-async function syncUserBatchesToStore(token: string, userId: string): Promise<{
+async function syncUserBatchesToStore(
+  token: string,
+  userId: string,
+  options?: { forceDailyCheck?: boolean; maxStaleMs?: number }
+): Promise<{
   syncedCount: number;
   syncedBatchIds: string[];
   totalStoredBatches: number;
@@ -4908,6 +5180,12 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
   if (existingPromise) {
     return existingPromise;
   }
+
+  const forceDailyCheck = Boolean(options?.forceDailyCheck);
+  const maxStaleMs =
+    typeof options?.maxStaleMs === 'number' && options.maxStaleMs > 0
+      ? options.maxStaleMs
+      : DAILY_BATCH_MAX_STALE_MS;
 
   const syncTask = appxBackgroundSyncContext.run(true, async () => {
     const [{ enrolledCourses: userEnrolled }, catalog] = await Promise.all([
@@ -4932,6 +5210,7 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
 
     const targets = Array.from(enrolledMap.values())
       .filter((c) => {
+        if (forceDailyCheck) return true;
         const stored = syncedDb.batches[c.id];
         if (!stored) return true;
         const isComplete =
@@ -4940,7 +5219,8 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
           !treeHasUnloadedFolders(stored.tree || []);
         const missingStreams = collectVideosMissingStreams(c.id, stored.tree || [], stored.videoStreams || {});
         if (missingStreams.length > 0) return true;
-        const freshSync = Date.now() - (stored.syncedAt || 0) < 24 * 60 * 60 * 1000;
+        const lastTreeCheck = stored.treeSyncedAt || 0;
+        const freshSync = lastTreeCheck > 0 && Date.now() - lastTreeCheck < maxStaleMs;
         return !(isComplete && freshSync);
       })
       .sort((a, b) => {
@@ -4954,7 +5234,8 @@ async function syncUserBatchesToStore(token: string, userId: string): Promise<{
           Boolean(storedB?.course?.synced) &&
           !isPublicOnlyTree(storedB?.tree || []) &&
           !treeHasUnloadedFolders(storedB?.tree || []);
-        return Number(completeA) - Number(completeB);
+        if (completeA !== completeB) return Number(completeA) - Number(completeB);
+        return (storedA?.treeSyncedAt || 0) - (storedB?.treeSyncedAt || 0);
       });
     const syncedIds: string[] = [];
     let totalVideos = 0;
@@ -5222,7 +5503,8 @@ async function handleCourseDetail(
 
       refreshCourseLiveInBackground(courseId, token, userId);
       const missingThumbnails = stats.videos > 0 && !treeHasAnyVideoThumbnail(storedTree);
-      if (!storedIsComplete || missingThumbnails || Date.now() - (storedBatch.syncedAt || 0) > 6 * 60 * 60 * 1000) {
+      const treeStale = Date.now() - (storedBatch.treeSyncedAt || 0) > COURSE_TREE_CHECK_TTL_MS;
+      if (!storedIsComplete || missingThumbnails || treeStale) {
         const userOwns = Boolean(token && userId && isUserLikelyCourseOwner(userId, courseId));
         if (userOwns && token && userId) {
           scheduleBackgroundCourseSync(courseObj, token, userId);
@@ -5615,11 +5897,16 @@ function computeDeltaVideosList<T extends { asset?: string; id?: string }>(
     }
   }
 
-  // Detect newly appended lectures beyond the previous server total count
+  // Detect newly appended or middle-inserted lectures beyond the previous server total count
   const prevTotal = typeof options.prevTotal === 'number' && options.prevTotal >= 0 ? options.prevTotal : -1;
   if (prevTotal >= 0 && total > prevTotal) {
     for (let i = prevTotal; i < total; i++) {
       pushIfNew(serverItems[i]);
+    }
+    if (collected.length === 0) {
+      for (const item of serverItems) {
+        pushIfNew(item);
+      }
     }
   }
 
@@ -5670,19 +5957,25 @@ async function handleFolderContents(
   folderId: string,
   token: string | null,
   userId: string | null,
-  forceRefresh = false
+  forceRefresh = false,
+  checkLiveIfStale = false
 ): Promise<{ statusCode: number; data: any }> {
   if (!isValidCourseId(courseId) || !isValidFolderId(folderId)) {
     return { statusCode: 400, data: { error: 'Invalid course or folder ID format' } };
   }
 
+  const folderCheckKey = `${courseId}:${folderId}`;
+  const lastLiveCheck = folderLiveCheckAt.get(folderCheckKey) || 0;
+  const shouldCheckLive =
+    forceRefresh || (checkLiveIfStale && Date.now() - lastLiveCheck > FOLDER_LIVE_CHECK_TTL_MS);
+
   const folderCacheKey = `${courseId}:${folderId}:${token && userId ? `user_${userId}` : 'public'}`;
-  const cachedFolder = !forceRefresh ? folderDetailCache.get(folderCacheKey) : undefined;
+  const cachedFolder = !shouldCheckLive ? folderDetailCache.get(folderCacheKey) : undefined;
   if (cachedFolder && Date.now() < cachedFolder.expiresAt) {
     return { statusCode: 200, data: cachedFolder.data };
   }
 
-  const inflightKey = `${folderCacheKey}:${forceRefresh ? 'refresh' : 'std'}`;
+  const inflightKey = `${folderCacheKey}:${shouldCheckLive ? 'refresh' : 'std'}`;
   const existingInflight = inflightFolderDetails.get(inflightKey);
   if (existingInflight) {
     return existingInflight;
@@ -5709,7 +6002,7 @@ async function handleFolderContents(
     const streamCollector: Record<string, StoredVideoStream> = {};
 
     if (
-      !forceRefresh &&
+      !shouldCheckLive &&
       storedNode &&
       ((storedNode.videos?.length || 0) + (storedNode.pdfs?.length || 0) + (storedNode.children?.length || 0) > 0) &&
       !treeHasUnloadedFolders([storedNode])
@@ -5731,6 +6024,9 @@ async function handleFolderContents(
       };
       folderDetailCache.set(folderCacheKey, { data, expiresAt: Date.now() + 3 * 60 * 1000 });
       return { statusCode: 200, data };
+    }
+    if (shouldCheckLive) {
+      folderLiveCheckAt.set(folderCheckKey, Date.now());
     }
 
   const userOwnsCourse = Boolean(token && userId && isUserLikelyCourseOwner(userId, courseId));
@@ -6314,18 +6610,40 @@ async function fetchLiveVideoCandidatesFromParmar(
   cookieHeader?: string;
   freeFlag?: string;
   isPurchased?: string;
+  authFailed?: boolean;
 } | null> {
   const authHeaders = buildAppxAuthHeaders(token, userId);
 
   let vidObj: any = null;
+  let sawAuthFailed = false;
   for (const folderWise of ['0', '1']) {
     if (Date.now() < appxCooldownUntil) break;
-    const detailRes = await fetchJsonWithTimeout(
-      `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=${folderWise}`,
-      { headers: authHeaders },
-      4500,
-      0
-    ).catch(() => null);
+    let detailRes: any = null;
+    let slotHeld = false;
+    try {
+      await acquireAppxSlot();
+      slotHeld = true;
+      const resp = await fetch(
+        `${PARMAR_API_BASE}/get/fetchVideoDetailsById?course_id=${encodeURIComponent(courseId)}&video_id=${encodeURIComponent(videoId)}&ytflag=${encodeURIComponent(String(ytFlag))}&folder_wise_course=${folderWise}`,
+        { headers: authHeaders, signal: AbortSignal.timeout(4500) }
+      );
+      if (resp.status === 401 || resp.status === 403) {
+        sawAuthFailed = true;
+        break;
+      }
+      if (resp.status === 429) {
+        appxLast429At = Date.now();
+        appxCooldownUntil = Math.max(appxCooldownUntil, Date.now() + 12000);
+        break;
+      }
+      if (resp.ok) {
+        detailRes = await resp.json().catch(() => null);
+      }
+    } catch {
+      detailRes = null;
+    } finally {
+      if (slotHeld) releaseAppxSlot();
+    }
     if (detailRes?.data) {
       const parsed = Array.isArray(detailRes.data) ? detailRes.data[0] : detailRes.data;
       if (parsed && typeof parsed === 'object') {
@@ -6334,6 +6652,13 @@ async function fetchLiveVideoCandidatesFromParmar(
       }
     }
     if (Date.now() - appxLast429At < 15000) break;
+  }
+
+  if (sawAuthFailed) {
+    return {
+      candidates: [],
+      authFailed: true
+    };
   }
 
   if (!vidObj) return null;
@@ -6463,7 +6788,9 @@ async function resolveVideoStream(
 
     const resolvePromise = (async () => {
     const memCached = videoStreamCache.get(cleanAsset);
-    const dbStored = syncedDb.batches[courseId]?.videoStreams?.[cleanAsset];
+    const dbStored =
+      syncedDb.batches[courseId]?.videoStreams?.[cleanAsset] ||
+      extraStreamsStore[cleanAsset];
     const directEntry: StoredVideoStream | null =
       (memCached && Date.now() < memCached.expiresAt ? memCached : null) || dbStored || null;
 
@@ -6572,9 +6899,17 @@ async function resolveVideoStream(
     let resolvedFreeFlag = existingEntry?.freeFlag;
     let resolvedOwnerUserId: string | null = null;
 
-    const resolveFromToken = async (authToken: string, authUserId: string) => {
+    const resolveDeadlineAt = Date.now() + 12000;
+    let sawOwnerAuthExpired = false;
+    let sawCallerAuthExpired = false;
+
+    const resolveFromToken = async (
+      authToken: string,
+      authUserId: string
+    ): Promise<{ authFailed: boolean; notPurchased: boolean }> => {
+      if (Date.now() >= resolveDeadlineAt) return { authFailed: false, notPurchased: false };
       if (Date.now() < appxCooldownUntil || (Date.now() - appxLast429At < 60000 && fallbackResult)) {
-        return;
+        return { authFailed: false, notPurchased: false };
       }
       const authHeaders = buildAppxAuthHeaders(authToken, authUserId);
       const liveDetails = await fetchLiveVideoCandidatesFromParmar(
@@ -6584,6 +6919,9 @@ async function resolveVideoStream(
         authToken,
         authUserId
       );
+      if (liveDetails?.authFailed) {
+        return { authFailed: true, notPurchased: false };
+      }
       if (liveDetails && liveDetails.candidates.length > 0) {
         candidates = liveDetails.candidates;
         resolvedTitle = liveDetails.title || resolvedTitle;
@@ -6591,14 +6929,14 @@ async function resolveVideoStream(
         resolvedFreeFlag = liveDetails.freeFlag ?? resolvedFreeFlag;
         resolvedFromDetails = true;
         resolvedOwnerUserId = authUserId;
-        return;
+        return { authFailed: false, notPurchased: false };
       }
 
       if (liveDetails && liveDetails.isPurchased === '0' && liveDetails.freeFlag !== '1') {
-        return;
+        return { authFailed: false, notPurchased: true };
       }
 
-      if (candidates.length === 0 && subjectId && subjectId !== '0' && Date.now() >= appxCooldownUntil) {
+      if (candidates.length === 0 && subjectId && subjectId !== '0' && Date.now() >= appxCooldownUntil && Date.now() < resolveDeadlineAt) {
         const topicItems = await fetchTopicItemsAll(
           courseId,
           subjectId,
@@ -6618,11 +6956,11 @@ async function resolveVideoStream(
         }
       }
 
-      if (candidates.length === 0 && (!subjectId || subjectId === '0') && Date.now() >= appxCooldownUntil) {
+      if (candidates.length === 0 && (!subjectId || subjectId === '0') && Date.now() >= appxCooldownUntil && Date.now() < resolveDeadlineAt) {
         const folderRes = await fetchJsonWithTimeout(
           `${PARMAR_API_BASE}/get/folder_contentsv3?course_id=${encodeURIComponent(courseId)}&parent_id=${encodeURIComponent(topicId && topicId !== '0' ? topicId : '-1')}&start=-1`,
           { headers: authHeaders },
-          6000,
+          5000,
           0
         );
         const match = (folderRes?.data || []).find((it: any) => String(it?.id) === videoId);
@@ -6636,6 +6974,7 @@ async function resolveVideoStream(
           }
         }
       }
+      return { authFailed: false, notPurchased: false };
     };
 
     const isUnlockedBatchStream = Boolean(syncedDb.batches[courseId]?.course?.unlockedForAll);
@@ -6644,21 +6983,40 @@ async function resolveVideoStream(
     let triedCallerToken = false;
     if (token && userId && courseId && videoId && videoId !== 'demo' && (userOwnsStreamCourse || !isUnlockedBatchStream)) {
       triedCallerToken = true;
-      await resolveFromToken(token, userId);
+      const callerRes = await resolveFromToken(token, userId);
+      if (callerRes.authFailed) {
+        sawCallerAuthExpired = true;
+        if (userOwnsStreamCourse) sawOwnerAuthExpired = true;
+      }
     }
 
-    if (candidates.length === 0 && courseId && videoId && videoId !== 'demo') {
+    if (candidates.length === 0 && courseId && videoId && videoId !== 'demo' && Date.now() < resolveDeadlineAt) {
       const fallbackAuths = await getSilentPlaybackFallbackCandidates(courseId).catch(() => []);
-      const ownerFallbackCount = fallbackAuths.filter((f) => f.isCourseOwner).length;
-      const tryLimit = Math.max(ownerFallbackCount + 4, 8);
-      for (const fb of fallbackAuths.slice(0, tryLimit)) {
+      // Always try all course owners first; limit non-owner checks to 2 fast probes so we never stall or trigger device limits
+      const owners = fallbackAuths.filter((f) => f.isCourseOwner);
+      const nonOwners = fallbackAuths.filter((f) => !f.isCourseOwner).slice(0, 2);
+      const orderedFallbacks = [...owners, ...nonOwners];
+
+      for (const fb of orderedFallbacks) {
+        if (Date.now() >= resolveDeadlineAt) break;
         if (fb.token === token && fb.userId === userId && triedCallerToken) continue;
         if (fb.token === token && fb.userId === userId) triedCallerToken = true;
-        await resolveFromToken(fb.token, fb.userId);
-        if (candidates.length === 0 && fb.account && (fb.account.refreshToken || fb.account.encryptedCredential)) {
-          const refreshedFb = await refreshContributorAccountAuth(fb.account, true).catch(() => null);
-          if (refreshedFb && refreshedFb.token !== fb.token) {
-            await resolveFromToken(refreshedFb.token, refreshedFb.userId);
+
+        const fbRes = await resolveFromToken(fb.token, fb.userId);
+        // CRITICAL: Only attempt re-login when Parmar actually returned HTTP 401/403 (authFailed).
+        // Never force re-login when token is valid but simply returned is_purchased='0'!
+        if (candidates.length === 0 && fbRes.authFailed) {
+          if (fb.isCourseOwner) sawOwnerAuthExpired = true;
+          if (fb.account && (fb.account.refreshToken || fb.account.encryptedCredential)) {
+            const refreshedFb = await refreshContributorAccountAuth(fb.account, false).catch(() => null);
+            if (refreshedFb && refreshedFb.token !== fb.token) {
+              await resolveFromToken(refreshedFb.token, refreshedFb.userId);
+              if (candidates.length > 0 && fb.isCourseOwner) {
+                sawOwnerAuthExpired = false;
+                // Quietly backfill other missing lectures for this batch once owner token is fresh
+                void backfillMissingCourseStreams(courseId, refreshedFb.token, refreshedFb.userId).catch(() => 0);
+              }
+            }
           }
         }
         if (candidates.length > 0) break;
@@ -6667,15 +7025,26 @@ async function resolveVideoStream(
     }
 
     // If fallback accounts didn't own this batch and the signed-in caller wasn't tried yet, try caller's token directly
-    if (candidates.length === 0 && token && userId && !triedCallerToken && courseId && videoId && videoId !== 'demo' && Date.now() - appxLast429At >= 5000) {
-      await resolveFromToken(token, userId);
+    if (
+      candidates.length === 0 &&
+      token &&
+      userId &&
+      !triedCallerToken &&
+      courseId &&
+      videoId &&
+      videoId !== 'demo' &&
+      Date.now() < resolveDeadlineAt &&
+      Date.now() - appxLast429At >= 5000
+    ) {
+      const callerRes = await resolveFromToken(token, userId);
+      if (callerRes.authFailed) sawCallerAuthExpired = true;
     }
 
-    if (candidates.length === 0 && courseId && Date.now() - appxLast429At >= 5000) {
+    if (candidates.length === 0 && courseId && Date.now() < resolveDeadlineAt && Date.now() - appxLast429At >= 5000) {
       const freeRes = await fetchJsonWithTimeout(
         `${PARMAR_API_BASE}/get/course_class_freecontentv2?courseid=${encodeURIComponent(courseId)}&start=-1`,
         { headers: buildAppxAuthHeaders(token, userId) },
-        6000,
+        4500,
         0
       );
       const match = (freeRes?.data || []).find((it: any) => String(it?.id) === videoId);
@@ -6691,7 +7060,7 @@ async function resolveVideoStream(
       const cbRes = await fetchJsonWithTimeout(
         `${PARMAR_API_BASE}/get/course_by_id?id=${encodeURIComponent(courseId)}`,
         { headers: buildAppxAuthHeaders(token, userId) },
-        6000,
+        5000,
         0
       );
       const rawCourse = Array.isArray(cbRes?.data) ? cbRes.data[0] : cbRes?.data;
@@ -6761,9 +7130,22 @@ async function resolveVideoStream(
         expiresAt: Date.now() + 30 * 60 * 1000
       });
 
-      // Persist resolved stream into syncedDb + Firebase asynchronously so future loads are 0ms across all users
+      // Persist resolved stream permanently into syncedDb + Firebase without bumping treeSyncedAt
       if (syncedDb.batches[courseId]) {
-        syncedDb.batches[courseId].videoStreams[cleanAsset] = streamEntry;
+        const prevStream = syncedDb.batches[courseId].videoStreams[cleanAsset];
+        const prevValid = prevStream
+          ? sanitizeStreamCandidates(prevStream.candidates || []).filter(
+              (c) => !isStreamCandidateExpired(c.url, prevStream.updatedAt)
+            )
+          : [];
+        const finalMerged =
+          prevValid.length > 0
+            ? sanitizeStreamCandidates([...probed.ordered, ...prevValid])
+            : probed.ordered;
+        syncedDb.batches[courseId].videoStreams[cleanAsset] = {
+          ...streamEntry,
+          candidates: finalMerged
+        };
         syncedDb.batches[courseId].course.unlockedForAll = true;
         if (resolvedOwnerUserId) {
           syncedDb.batches[courseId].course.ownerUserIds = Array.from(
@@ -6776,6 +7158,9 @@ async function resolveVideoStream(
         syncedDb.updatedAt = Date.now();
         saveSyncedDb();
         void saveCloudBatch(courseId, syncedDb.batches[courseId]).catch(() => false);
+      } else {
+        extraStreamsStore[cleanAsset] = streamEntry;
+        void saveCloudExtraStream(cleanAsset, streamEntry).catch(() => false);
       }
 
       const playback = buildClientPlaybackUrls(probed.ordered, resolvedCookieHeader);
@@ -6797,15 +7182,32 @@ async function resolveVideoStream(
       };
     }
 
+    if (sawOwnerAuthExpired) {
+      return {
+        statusCode: 401,
+        payload: {
+          status: 'error',
+          code: 401,
+          requiresAuth: true,
+          ownerTokenExpired: true,
+          error:
+            'Batch owner session expired. Please sign in once with the purchased Parmar ID / password / OTP to restore and save these new lectures permanently.',
+          asset_id: cleanAsset,
+          title: resolvedTitle
+        }
+      };
+    }
+
     return {
       statusCode: token ? 404 : 401,
       payload: {
         status: 'error',
         code: token ? 404 : 401,
-        requiresAuth: !token,
+        requiresAuth: !token || sawCallerAuthExpired,
+        ...(sawCallerAuthExpired ? { tokenExpired: true } : {}),
         error: token
-          ? 'No playable video stream URL was found for this Parmar Academy lecture.'
-          : 'Please sign in with an enrolled Parmar Academy OTP or password account to unlock this lecture.',
+          ? 'No playable stream link is available yet for this lecture. If this batch was purchased on another Parmar ID, sign in with that ID once to save it permanently.'
+          : 'Please sign in once with an enrolled Parmar Academy ID / password / OTP to unlock and save this new lecture.',
         asset_id: cleanAsset,
         title: resolvedTitle
       }
@@ -6988,6 +7390,8 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         updatedAt: Date.now()
       }).catch(() => false);
       invalidateCloudAccountsCache();
+      contributorReauthBlockedUntil.delete(resolvedUserId);
+      contributorReauthReason.delete(resolvedUserId);
 
       const session = issueServerSession({
         userId: resolvedUserId,
@@ -7081,6 +7485,8 @@ app.post('/api/auth/login', async (req, res) => {
     updatedAt: Date.now()
   }).catch(() => false);
   invalidateCloudAccountsCache();
+  contributorReauthBlockedUntil.delete(loginRes.resolvedUserId);
+  contributorReauthReason.delete(loginRes.resolvedUserId);
 
   const session = issueServerSession({
     userId: loginRes.resolvedUserId,
@@ -7693,16 +8099,22 @@ function hydrateRefsFromStoredState(): void {
       if (p?.link || p?.url) registerPdfRef(p.link || p.url);
     }
   }
-  if (liveClassesCache.value?.data?.classes) {
-    for (const lc of liveClassesCache.value.data.classes) {
-      if (lc?.pdfLink) registerPdfRef(lc.pdfLink);
-    }
+  for (const vs of Object.values(extraStreamsStore)) {
+    if (vs?.pdfLink) registerPdfRef(vs.pdfLink);
   }
-  if (dailyUpdatesCache.value?.data) {
-    for (const ca of dailyUpdatesCache.value.data.currentAffairs || []) {
+  const liveSources = [
+    ...(liveClassesCache.value?.data?.classes || []),
+    ...(persistedLiveClassesFallback.classes || [])
+  ];
+  for (const lc of liveSources) {
+    if (lc?.pdfLink) registerPdfRef(lc.pdfLink);
+  }
+  const dailySources = [dailyUpdatesCache.value?.data, persistedDailyUpdatesFallback.data].filter(Boolean);
+  for (const ds of dailySources) {
+    for (const ca of ds.currentAffairs || []) {
       if (ca?.pdfLink) registerPdfRef(ca.pdfLink);
     }
-    for (const mag of dailyUpdatesCache.value.data.magazines || []) {
+    for (const mag of ds.magazines || []) {
       if (mag?.pdfLink) registerPdfRef(mag.pdfLink);
     }
   }
@@ -7725,7 +8137,8 @@ app.post('/api/sync-batches', async (req, res) => {
   try {
     await hydrateSyncedDbFromCloud().catch(() => {});
     if (token && userId) {
-      const syncPromise = syncUserBatchesToStore(token, userId);
+      const forceDailyCheck = req.query.force === '1' || req.body?.force === true;
+      const syncPromise = syncUserBatchesToStore(token, userId, { forceDailyCheck });
       const result = await Promise.race([
         syncPromise.then((summary) => ({ done: true as const, summary })),
         new Promise<{ done: false }>((resolve) => setTimeout(() => resolve({ done: false }), 15000))
@@ -7844,7 +8257,8 @@ app.post('/api/course/:id/delta', async (req, res) => {
   }
   try {
     const { token, userId } = await resolveAuthContext(req);
-    const result = await handleCourseDetail(req.params.id, token, userId, false);
+    const forceCheck = Boolean(req.body?.forceCheck);
+    const result = await handleCourseDetail(req.params.id, token, userId, forceCheck);
     if (result.statusCode !== 200 || !result.data) {
       return res.status(result.statusCode).json(result.data);
     }
@@ -8017,7 +8431,7 @@ app.post('/api/course/:id/folder/:folderId/delta', async (req, res) => {
   }
   try {
     const { token, userId } = await resolveAuthContext(req);
-    const result = await handleFolderContents(req.params.id, req.params.folderId, token, userId, false);
+    const result = await handleFolderContents(req.params.id, req.params.folderId, token, userId, false, true);
     if (result.statusCode !== 200 || !result.data) {
       return res.status(result.statusCode).json(result.data);
     }
@@ -8170,123 +8584,180 @@ app.get('/api/pdf/resolve', async (req, res) => {
   });
 });
 
+async function refreshGlobalLiveClasses(
+  token: string | null,
+  userId: string | null,
+  forceRefresh = false
+): Promise<any[]> {
+  if (!forceRefresh && !token && liveClassesCache.value && Date.now() < liveClassesCache.value.expiresAt) {
+    return Array.isArray(liveClassesCache.value.data?.classes)
+      ? liveClassesCache.value.data.classes
+      : [];
+  }
+
+  const requestHeaders = buildAppxAuthHeaders(token, userId);
+  const liveItems: any[] = [];
+  const seenAssets = new Set<string>();
+
+  for (const stored of Object.values(syncedDb.batches)) {
+    const cId = stored.course.id;
+    const cName = stored.course.name;
+    const thumb = stored.course.thumbnail || PARMAR_FALLBACK_THUMB;
+
+    const walkLive = (nodes: any[], pathNames: string[] = []) => {
+      for (const node of nodes || []) {
+        const nextPath = [...pathNames, node.name].filter(Boolean);
+        for (const v of node.videos || []) {
+          if (v?.isLive || /\blive\b|लाइव/i.test(v?.title || '')) {
+            const assetKey = String(v.asset || '').trim();
+            if (!assetKey || seenAssets.has(assetKey)) continue;
+            seenAssets.add(assetKey);
+            liveItems.push({
+              id: assetKey,
+              title: v.title,
+              courseId: cId,
+              courseName: cName,
+              chapterName: nextPath.join(' › ') || cName,
+              thumbnail: thumb,
+              asset: assetKey,
+              ...(v.pdfLink ? { pdfLink: v.pdfLink } : {}),
+              status: 'recorded'
+            });
+          }
+        }
+        if (Array.isArray(node.children) && node.children.length > 0) {
+          walkLive(node.children, nextPath);
+        }
+      }
+    };
+    walkLive(stored.tree || []);
+  }
+
+  // Prioritize enrolled & most recently active batches (top 16 in chunks of 4)
+  const batchTargets = Object.values(syncedDb.batches)
+    .sort((a, b) => {
+      const enA = a.course?.enrolled ? 1 : 0;
+      const enB = b.course?.enrolled ? 1 : 0;
+      if (enA !== enB) return enB - enA;
+      return (b.syncedAt || 0) - (a.syncedAt || 0);
+    })
+    .slice(0, 16)
+    .map((b) => b.course);
+
+  for (let i = 0; i < batchTargets.length; i += 4) {
+    if (Date.now() < appxCooldownUntil) break;
+    const chunk = batchTargets.slice(i, i + 4);
+    await Promise.all(
+      chunk.map(async (course) => {
+        const sup = await fetchCourseLiveAndPreviousVideos(course.id, requestHeaders).catch(() => ({
+          liveItems: [],
+          prevLiveItems: []
+        }));
+        let batchAddedStream = false;
+
+        const processItems = (arr: any[], statusKind: 'live' | 'recorded') => {
+          for (const it of arr) {
+            const itemId = String(it?.id || '').trim();
+            if (!itemId) continue;
+            const ytFlag = Number(it?.ytFlag || it?.ytFlagWeb || 0);
+            const assetKey = `parmar:${course.id}:${itemId}:${it?.subject || '0'}:${it?.topic || '0'}:${ytFlag}`;
+            const candidates = sanitizeStreamCandidates(extractCandidatesFromAppxItem(it));
+            const cookieHeader = extractAppxCookieHeader(it);
+            if (candidates.length > 0) {
+              const prevEntry = syncedDb.batches[course.id]?.videoStreams?.[assetKey];
+              const prevValid = prevEntry ? sanitizeStreamCandidates(prevEntry.candidates || []) : [];
+              const prevStillValid =
+                prevValid.length > 0 && !hasExpiredOrEphemeralPrimary(prevValid, prevEntry?.updatedAt);
+              const prevUrls = new Set(prevValid.map((c) => c.url));
+              const newOnes = candidates.filter((c) => !prevUrls.has(c.url));
+              if (!prevEntry || prevValid.length === 0 || newOnes.length > 0) {
+                const combined = prevStillValid
+                  ? sanitizeStreamCandidates([...prevValid, ...newOnes])
+                  : sanitizeStreamCandidates([...candidates, ...prevValid]);
+                const liveStreamEntry: StoredVideoStream = {
+                  title: String(it.Title || it.title || prevEntry?.title || 'Live Class').trim(),
+                  ytFlag,
+                  candidates: combined,
+                  updatedAt: Date.now(),
+                  ...(cookieHeader || prevEntry?.cookieHeader ? { cookieHeader: cookieHeader || prevEntry?.cookieHeader } : {}),
+                  ...(sanitizeHttpUrl(it?.thumbnail) || prevEntry?.thumbnail
+                    ? { thumbnail: sanitizeHttpUrl(it?.thumbnail) || prevEntry?.thumbnail }
+                    : {})
+                };
+                videoStreamCache.set(assetKey, {
+                  ...liveStreamEntry,
+                  expiresAt: Date.now() + 30 * 60 * 1000
+                });
+                if (syncedDb.batches[course.id]) {
+                  syncedDb.batches[course.id].videoStreams[assetKey] = liveStreamEntry;
+                  batchAddedStream = true;
+                } else {
+                  extraStreamsStore[assetKey] = liveStreamEntry;
+                  void saveCloudExtraStream(assetKey, liveStreamEntry).catch(() => false);
+                }
+              }
+            }
+            if (seenAssets.has(assetKey)) continue;
+            seenAssets.add(assetKey);
+
+            const pdfUrl = sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link);
+            registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
+
+            liveItems.unshift({
+              id: assetKey,
+              title: String(it?.Title || it?.title || 'Live Session').trim(),
+              courseId: course.id,
+              courseName: course.name,
+              chapterName: statusKind === 'live' ? 'Live Now' : 'Recent Live Class',
+              thumbnail: sanitizeHttpUrl(it?.thumbnail) || course.thumbnail || PARMAR_FALLBACK_THUMB,
+              asset: assetKey,
+              ...(pdfUrl ? { pdfLink: pdfUrl } : {}),
+              startTime: it?.date_and_time || it?.strtotime || undefined,
+              status: statusKind
+            });
+          }
+        };
+
+        processItems(sup.liveItems, 'live');
+        processItems(sup.prevLiveItems.slice(0, 8), 'recorded');
+        if (batchAddedStream && syncedDb.batches[course.id]) {
+          syncedDb.updatedAt = Date.now();
+          saveSyncedDb();
+          void saveCloudBatch(course.id, syncedDb.batches[course.id]).catch(() => false);
+        }
+      })
+    );
+  }
+
+  for (const prevItem of persistedLiveClassesFallback.classes) {
+    const key = String(prevItem?.id || prevItem?.asset || '').trim();
+    if (!key || seenAssets.has(key)) continue;
+    seenAssets.add(key);
+    liveItems.push(prevItem);
+  }
+
+  const fullClasses = liveItems.slice(0, 150);
+  if (fullClasses.length > 0) {
+    persistedLiveClassesFallback.classes = fullClasses;
+    persistedLiveClassesFallback.updatedAt = Date.now();
+    void saveCloudLiveClasses(fullClasses).catch(() => false);
+  }
+  if (!token) {
+    liveClassesCache.value = {
+      data: { status: 'success', total: fullClasses.length, classes: fullClasses },
+      expiresAt: Date.now() + 3 * 60 * 1000
+    };
+  }
+  return fullClasses;
+}
+
 // 8b. Live & Upcoming Classes across Parmar Academy batches (zero raw video/PDF URLs)
 app.get('/api/live-classes', async (req, res) => {
   try {
     await hydrateSyncedDbFromCloud().catch(() => {});
     const { token, userId } = await resolveAuthContext(req);
-    let fullClasses: any[] = [];
-
-    if (!token && liveClassesCache.value && Date.now() < liveClassesCache.value.expiresAt) {
-      fullClasses = Array.isArray(liveClassesCache.value.data?.classes)
-        ? liveClassesCache.value.data.classes
-        : [];
-    } else {
-      const requestHeaders = buildAppxAuthHeaders(token, userId);
-      const liveItems: any[] = [];
-      const seenAssets = new Set<string>();
-
-      // Collect pre-identified live lectures from stored synced batches
-      for (const stored of Object.values(syncedDb.batches)) {
-        const cId = stored.course.id;
-        const cName = stored.course.name;
-        const thumb = stored.course.thumbnail || PARMAR_FALLBACK_THUMB;
-
-        const walkLive = (nodes: any[], pathNames: string[] = []) => {
-          for (const node of nodes || []) {
-            const nextPath = [...pathNames, node.name].filter(Boolean);
-            for (const v of node.videos || []) {
-              if (v?.isLive || /\blive\b|लाइव/i.test(v?.title || '')) {
-                const assetKey = String(v.asset || '').trim();
-                if (!assetKey || seenAssets.has(assetKey)) continue;
-                seenAssets.add(assetKey);
-                liveItems.push({
-                  id: assetKey,
-                  title: v.title,
-                  courseId: cId,
-                  courseName: cName,
-                  chapterName: nextPath.join(' › ') || cName,
-                  thumbnail: thumb,
-                  asset: assetKey,
-                  ...(v.pdfLink ? { pdfLink: v.pdfLink } : {}),
-                  status: 'recorded'
-                });
-              }
-            }
-            if (Array.isArray(node.children) && node.children.length > 0) {
-              walkLive(node.children, nextPath);
-            }
-          }
-        };
-        walkLive(stored.tree || []);
-      }
-
-      // Query live status & previous live classes across top synced batches when live endpoints respond
-      const batchTargets = Object.values(syncedDb.batches)
-        .slice(0, 6)
-        .map((b) => b.course);
-
-      await Promise.all(
-        batchTargets.map(async (course) => {
-          const sup = await fetchCourseLiveAndPreviousVideos(course.id, requestHeaders).catch(() => ({
-            liveItems: [],
-            prevLiveItems: []
-          }));
-
-          const processItems = (arr: any[], statusKind: 'live' | 'recorded') => {
-            for (const it of arr) {
-              const itemId = String(it?.id || '').trim();
-              if (!itemId) continue;
-              const ytFlag = Number(it?.ytFlag || it?.ytFlagWeb || 0);
-              const assetKey = `parmar:${course.id}:${itemId}:${it?.subject || '0'}:${it?.topic || '0'}:${ytFlag}`;
-              const candidates = extractCandidatesFromAppxItem(it);
-              const cookieHeader = extractAppxCookieHeader(it);
-              if (candidates.length > 0) {
-                videoStreamCache.set(assetKey, {
-                  title: String(it.Title || it.title || 'Live Class').trim(),
-                  ytFlag,
-                  candidates,
-                  updatedAt: Date.now(),
-                  ...(cookieHeader ? { cookieHeader } : {}),
-                  expiresAt: Date.now() + 30 * 60 * 1000
-                });
-              }
-              if (seenAssets.has(assetKey)) continue;
-              seenAssets.add(assetKey);
-
-              const pdfUrl = sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link);
-              registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
-
-              liveItems.unshift({
-                id: assetKey,
-                title: String(it?.Title || it?.title || 'Live Session').trim(),
-                courseId: course.id,
-                courseName: course.name,
-                chapterName: statusKind === 'live' ? 'Live Now' : 'Recent Live Class',
-                thumbnail: sanitizeHttpUrl(it?.thumbnail) || course.thumbnail || PARMAR_FALLBACK_THUMB,
-                asset: assetKey,
-                ...(pdfUrl ? { pdfLink: pdfUrl } : {}),
-                startTime: it?.date_and_time || it?.strtotime || undefined,
-                status: statusKind
-              });
-            }
-          };
-
-          processItems(sup.liveItems, 'live');
-          processItems(sup.prevLiveItems.slice(0, 8), 'recorded');
-        })
-      );
-
-      fullClasses = liveItems.slice(0, 120);
-      const basePayload = {
-        status: 'success',
-        total: fullClasses.length,
-        classes: fullClasses
-      };
-      if (!token) {
-        liveClassesCache.value = { data: basePayload, expiresAt: Date.now() + 3 * 60 * 1000 };
-      }
-    }
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const fullClasses = await refreshGlobalLiveClasses(token, userId, forceRefresh);
 
     const showAll = req.query.all === '1' || req.query.all === 'true';
     const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -8314,92 +8785,8 @@ app.post('/api/live-classes/delta', async (req, res) => {
   try {
     await hydrateSyncedDbFromCloud().catch(() => {});
     const { token, userId } = await resolveAuthContext(req);
-    const requestHeaders = buildAppxAuthHeaders(token, userId);
-
-    let fullClasses: any[] = [];
-    if (!token && liveClassesCache.value && Date.now() < liveClassesCache.value.expiresAt) {
-      fullClasses = Array.isArray(liveClassesCache.value.data?.classes)
-        ? liveClassesCache.value.data.classes
-        : [];
-    } else {
-      const liveItems: any[] = [];
-      const seenAssets = new Set<string>();
-      for (const stored of Object.values(syncedDb.batches)) {
-        const cId = stored.course.id;
-        const cName = stored.course.name;
-        const thumb = stored.course.thumbnail || PARMAR_FALLBACK_THUMB;
-        const walkLive = (nodes: any[], pathNames: string[] = []) => {
-          for (const node of nodes || []) {
-            const nextPath = [...pathNames, node.name].filter(Boolean);
-            for (const v of node.videos || []) {
-              if (v?.isLive || /\blive\b|लाइव/i.test(v?.title || '')) {
-                const assetKey = String(v.asset || '').trim();
-                if (!assetKey || seenAssets.has(assetKey)) continue;
-                seenAssets.add(assetKey);
-                liveItems.push({
-                  id: assetKey,
-                  title: v.title,
-                  courseId: cId,
-                  courseName: cName,
-                  chapterName: nextPath.join(' › ') || cName,
-                  thumbnail: thumb,
-                  asset: assetKey,
-                  ...(v.pdfLink ? { pdfLink: v.pdfLink } : {}),
-                  status: 'recorded'
-                });
-              }
-            }
-            if (Array.isArray(node.children) && node.children.length > 0) {
-              walkLive(node.children, nextPath);
-            }
-          }
-        };
-        walkLive(stored.tree || []);
-      }
-
-      const batchTargets = Object.values(syncedDb.batches).slice(0, 6).map((b) => b.course);
-      await Promise.all(
-        batchTargets.map(async (course) => {
-          const sup = await fetchCourseLiveAndPreviousVideos(course.id, requestHeaders).catch(() => ({
-            liveItems: [],
-            prevLiveItems: []
-          }));
-          const processItems = (arr: any[], statusKind: 'live' | 'recorded') => {
-            for (const it of arr) {
-              const itemId = String(it?.id || '').trim();
-              if (!itemId) continue;
-              const ytFlag = Number(it?.ytFlag || it?.ytFlagWeb || 0);
-              const assetKey = `parmar:${course.id}:${itemId}:${it?.subject || '0'}:${it?.topic || '0'}:${ytFlag}`;
-              if (seenAssets.has(assetKey)) continue;
-              seenAssets.add(assetKey);
-              const pdfUrl = sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link);
-              registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
-              liveItems.unshift({
-                id: assetKey,
-                title: String(it?.Title || it?.title || 'Live Session').trim(),
-                courseId: course.id,
-                courseName: course.name,
-                chapterName: statusKind === 'live' ? 'Live Now' : 'Recent Live Class',
-                thumbnail: sanitizeHttpUrl(it?.thumbnail) || course.thumbnail || PARMAR_FALLBACK_THUMB,
-                asset: assetKey,
-                ...(pdfUrl ? { pdfLink: pdfUrl } : {}),
-                startTime: it?.date_and_time || it?.strtotime || undefined,
-                status: statusKind
-              });
-            }
-          };
-          processItems(sup.liveItems, 'live');
-          processItems(sup.prevLiveItems.slice(0, 8), 'recorded');
-        })
-      );
-      fullClasses = liveItems.slice(0, 120);
-      if (!token) {
-        liveClassesCache.value = {
-          data: { status: 'success', total: fullClasses.length, classes: fullClasses },
-          expiresAt: Date.now() + 3 * 60 * 1000
-        };
-      }
-    }
+    const forceRefresh = Boolean(req.body?.forceRefresh);
+    const fullClasses = await refreshGlobalLiveClasses(token, userId, forceRefresh);
 
     const deltaRes = computeDeltaVideosList(
       fullClasses,
@@ -8428,71 +8815,101 @@ app.post('/api/live-classes/delta', async (req, res) => {
   }
 });
 
-// 8c. Daily Updates (Current Affairs PDFs + Study Magazines & Bullet PDFs; zero raw URLs)
-app.get('/api/daily-updates', async (_req, res) => {
-  try {
-    if (dailyUpdatesCache.value && Date.now() < dailyUpdatesCache.value.expiresAt) {
-      return res.json(sanitizeMediaPayloadForClient(dailyUpdatesCache.value.data));
+async function refreshGlobalDailyUpdates(forceRefresh = false) {
+  if (!forceRefresh && dailyUpdatesCache.value && Date.now() < dailyUpdatesCache.value.expiresAt) {
+    return dailyUpdatesCache.value.data;
+  }
+
+  const [caItems, magazineItems] = await Promise.all([
+    fetchAllAppxRecords(
+      (start) => `${PARMAR_API_BASE}/get/currentaffairs?start=${start}`,
+      APPX_BASE_HEADERS,
+      9000
+    ).catch(() => []),
+    fetchAllAppxRecords(
+      (start) => `${PARMAR_API_BASE}/get/notes2_list?start=${start}`,
+      APPX_BASE_HEADERS,
+      9000
+    ).catch(() => [])
+  ]);
+
+  const currentAffairs = caItems
+    .map((it: any) => {
+      const pdfUrl =
+        sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link) ||
+        sanitizeValidMediaUrl(decryptAppxField(it?.pdf_summary_link) || it?.pdf_summary_link);
+      if (!pdfUrl) return null;
+      registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
+      return {
+        id: String(it?.id || ''),
+        title: String(it?.title || it?.Title || 'Current Affairs').trim(),
+        date: String(it?.date_and_time || '').trim(),
+        thumbnail: sanitizeHttpUrl(it?.thumbnail) || PARMAR_FALLBACK_THUMB,
+        pdfLink: pdfUrl
+      };
+    })
+    .filter(Boolean);
+
+  const magazines = magazineItems
+    .map((it: any) => {
+      const pdfUrl =
+        sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link) ||
+        sanitizeValidMediaUrl(decryptAppxField(it?.demo_pdf) || it?.demo_pdf) ||
+        sanitizeValidMediaUrl(decryptAppxField(it?.pdf_summary_link) || it?.pdf_summary_link);
+      if (!pdfUrl) return null;
+      registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
+      return {
+        id: String(it?.id || ''),
+        title: String(it?.title || it?.Title || 'Study Magazine').trim(),
+        description: stripHtml(it?.description || '').slice(0, 200),
+        thumbnail: sanitizeHttpUrl(it?.image || it?.thumbnail) || PARMAR_FALLBACK_THUMB,
+        pdfLink: pdfUrl,
+        isSample: !it?.pdf_link && Boolean(it?.demo_pdf)
+      };
+    })
+    .filter(Boolean);
+
+  const prevDaily = persistedDailyUpdatesFallback.data || { currentAffairs: [], magazines: [], notices: [] };
+  const mergeByKey = (fresh: any[], old: any[]) => {
+    const seen = new Set<string>();
+    const out: any[] = [];
+    for (const item of [...fresh, ...old]) {
+      const k = String(item?.id || item?.pdfLink || item?.title || '').trim();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(item);
     }
+    return out;
+  };
 
-    const [caItems, magazineItems] = await Promise.all([
-      fetchAllAppxRecords(
-        (start) => `${PARMAR_API_BASE}/get/currentaffairs?start=${start}`,
-        APPX_BASE_HEADERS,
-        9000
-      ).catch(() => []),
-      fetchAllAppxRecords(
-        (start) => `${PARMAR_API_BASE}/get/notes2_list?start=${start}`,
-        APPX_BASE_HEADERS,
-        9000
-      ).catch(() => [])
-    ]);
+  const mergedCA = mergeByKey(currentAffairs, prevDaily.currentAffairs || []);
+  const mergedMags = mergeByKey(magazines, prevDaily.magazines || []);
+  const payload = {
+    status: 'success',
+    currentAffairs: mergedCA,
+    magazines: mergedMags,
+    notices: []
+  };
+  if (mergedCA.length > 0 || mergedMags.length > 0) {
+    persistedDailyUpdatesFallback.data = payload;
+    persistedDailyUpdatesFallback.updatedAt = Date.now();
+    void saveCloudDailyUpdates(payload).catch(() => false);
+  }
+  dailyUpdatesCache.value = { data: payload, expiresAt: Date.now() + 5 * 60 * 1000 };
+  return payload;
+}
 
-    const currentAffairs = caItems
-      .map((it: any) => {
-        const pdfUrl =
-          sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link) ||
-          sanitizeValidMediaUrl(decryptAppxField(it?.pdf_summary_link) || it?.pdf_summary_link);
-        if (!pdfUrl) return null;
-        registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
-        return {
-          id: String(it?.id || ''),
-          title: String(it?.title || it?.Title || 'Current Affairs').trim(),
-          date: String(it?.date_and_time || '').trim(),
-          thumbnail: sanitizeHttpUrl(it?.thumbnail) || PARMAR_FALLBACK_THUMB,
-          pdfLink: pdfUrl
-        };
-      })
-      .filter(Boolean);
-
-    const magazines = magazineItems
-      .map((it: any) => {
-        const pdfUrl =
-          sanitizeValidMediaUrl(decryptAppxField(it?.pdf_link) || it?.pdf_link) ||
-          sanitizeValidMediaUrl(decryptAppxField(it?.demo_pdf) || it?.demo_pdf) ||
-          sanitizeValidMediaUrl(decryptAppxField(it?.pdf_summary_link) || it?.pdf_summary_link);
-        if (!pdfUrl) return null;
-        registerEncryptedPdfMeta(pdfUrl, it?.pdf_encryption_version, it?.pdf_encryption_key);
-        return {
-          id: String(it?.id || ''),
-          title: String(it?.title || it?.Title || 'Study Magazine').trim(),
-          description: stripHtml(it?.description || '').slice(0, 200),
-          thumbnail: sanitizeHttpUrl(it?.image || it?.thumbnail) || PARMAR_FALLBACK_THUMB,
-          pdfLink: pdfUrl,
-          isSample: !it?.pdf_link && Boolean(it?.demo_pdf)
-        };
-      })
-      .filter(Boolean);
-
-    const payload = {
-      status: 'success',
-      currentAffairs,
-      magazines,
-      notices: []
-    };
-    dailyUpdatesCache.value = { data: payload, expiresAt: Date.now() + 5 * 60 * 1000 };
+// 8c. Daily Updates (Current Affairs PDFs + Study Magazines & Bullet PDFs; zero raw URLs)
+app.get('/api/daily-updates', async (req, res) => {
+  try {
+    await hydrateSyncedDbFromCloud().catch(() => {});
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const payload = await refreshGlobalDailyUpdates(forceRefresh);
     return res.json(sanitizeMediaPayloadForClient(payload));
   } catch (err: any) {
+    if (persistedDailyUpdatesFallback.data) {
+      return res.json(sanitizeMediaPayloadForClient(persistedDailyUpdatesFallback.data));
+    }
     return res.status(500).json({ error: err?.message || 'Failed to load daily updates' });
   }
 });
@@ -8774,29 +9191,44 @@ async function startServer() {
     });
   }
 
+let dailyAutoSyncRunning = false;
+
+async function runDailyAutoSyncCycle(): Promise<void> {
+  if (dailyAutoSyncRunning || Date.now() < appxCooldownUntil) return;
+  dailyAutoSyncRunning = true;
+  try {
+    await hydrateSyncedDbFromCloud().catch(() => {});
+    await refreshGlobalDailyUpdates(true).catch(() => null);
+    await refreshGlobalLiveClasses(null, null, true).catch(() => null);
+
+    const accounts = await loadAllCloudAccounts().catch(() => []);
+    for (const acc of accounts) {
+      if (Date.now() < appxCooldownUntil) break;
+      const uid = String(acc.upstreamUserId || '').trim();
+      const tok = String(acc.upstreamToken || '').trim();
+      if (!uid || !tok || isJwtExpired(tok)) continue;
+      // Do NOT spam /post/userLogin inside background scheduler — only sync accounts with currently valid tokens
+      const enrolledIds = Array.isArray(acc.enrolledBatchIds) ? acc.enrolledBatchIds : [];
+      if (enrolledIds.length === 0) continue;
+      await syncUserBatchesToStore(tok, uid, { maxStaleMs: DAILY_BATCH_MAX_STALE_MS }).catch(() => null);
+    }
+  } finally {
+    dailyAutoSyncRunning = false;
+  }
+}
+
   hydrateSyncedDbFromCloud()
-    .then(() => ensureEnvParmarAuth())
-    .then((envAuth) => {
-      if (!envAuth?.token || !envAuth?.userId) return;
-      // Quietly pre-warm shallow subject trees for enrolled batches missing curriculum folders
+    .then(() => {
+      // Quiet boot refresh of daily updates, live classes & stale batches (strictly add-only, zero login spam)
       setTimeout(() => {
-        if (Date.now() < appxCooldownUntil) return;
-        void appxBackgroundSyncContext.run(true, async () => {
-          const missingIds = Object.values(syncedDb.batches)
-            .filter((b) => {
-              if (!b?.course?.enrolled) return false;
-              return !(b.tree || []).some((n: any) => {
-                const id = String(n?.id || '');
-                return id.startsWith('sub_') || id.startsWith('fld_') || id.startsWith('parmar_folder_');
-              });
-            })
-            .map((b) => b.course.id);
-          for (const cid of missingIds) {
-            if (Date.now() < appxCooldownUntil) break;
-            await handleCourseDetail(cid, envAuth.token, envAuth.userId).catch(() => null);
-          }
-        });
-      }, 6000);
+        void runDailyAutoSyncCycle().catch(() => {});
+      }, 15_000);
+      setInterval(() => {
+        void refreshGlobalDailyUpdates(true).catch(() => null);
+      }, DAILY_UPDATES_AUTO_REFRESH_MS).unref();
+      setInterval(() => {
+        void runDailyAutoSyncCycle().catch(() => {});
+      }, DAILY_AUTO_SYNC_INTERVAL_MS).unref();
     })
     .catch(() => {});
   app.listen(PORT, '0.0.0.0', () => {

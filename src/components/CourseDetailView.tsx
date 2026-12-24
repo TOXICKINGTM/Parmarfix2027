@@ -864,14 +864,19 @@ export const CourseDetailView: React.FC<CourseDetailViewProps> = ({
           return (
             <div
               id="active-video-player"
-              className="rounded-2xl overflow-hidden bg-[#09090b] border border-white/15 shadow-2xl scroll-mt-16"
+              className="rounded-2xl overflow-hidden bg-[#060608] border border-white/12 shadow-2xl scroll-mt-16"
             >
-              <div className="px-4 py-3 bg-[#0d0d10] border-b border-white/10 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
+              <div className="px-4 py-3 bg-[#0a0a0d] border-b border-white/10 flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 text-xs text-zinc-400">
-                    <span className="font-semibold text-amber-400 tabular-nums">
+                    <span className="font-heading font-bold text-white tracking-tight shrink-0">
+                      L2R STUDY
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-semibold text-amber-400 tabular-nums shrink-0">
                       {activeVideo.index ? `Lecture #${activeVideo.index}` : 'Now Playing'}
                     </span>
+                    <span aria-hidden="true">·</span>
                     <span className="truncate">{activeVideo.courseTitle || displayCourse.name}</span>
                   </div>
                   <h3 className="text-sm sm:text-base font-semibold text-white font-heading truncate mt-0.5">

@@ -78,22 +78,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       onClick={onClose}
     >
       <div
-        className={`relative w-full bg-[#09090b] rounded-2xl sm:rounded-3xl border border-white/15 shadow-2xl overflow-hidden flex flex-col transition-all duration-300 ${
+        className={`relative w-full bg-[#060608] rounded-2xl sm:rounded-3xl border border-white/12 shadow-2xl overflow-hidden flex flex-col transition-all duration-300 ${
           isTheater ? 'max-w-6xl max-h-[98vh]' : 'max-w-4xl max-h-[92vh]'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Modal Top Header Bar */}
-        <div className="px-4 py-3 sm:px-6 sm:py-3.5 bg-[#0d0d10] border-b border-white/10 flex items-center justify-between gap-3 shrink-0 flex-wrap sm:flex-nowrap">
+        {/* Branded Cinema Header Bar */}
+        <div className="px-4 py-3 sm:px-6 sm:py-3.5 bg-[#0a0a0d] border-b border-white/10 flex items-center justify-between gap-3 shrink-0 flex-wrap sm:flex-nowrap">
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 text-xs text-zinc-400">
-              <span className="font-semibold text-amber-400">
+              <span className="font-heading font-bold text-white tracking-tight shrink-0">
+                L2R STUDY
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-semibold text-amber-400 tabular-nums shrink-0">
                 {lectureNumber ? `Lecture #${lectureNumber}` : 'Video Lecture'}
               </span>
               {courseTitle && (
-                <span className="truncate hidden sm:inline">
-                  {courseTitle}
-                </span>
+                <>
+                  <span className="hidden sm:inline" aria-hidden="true">·</span>
+                  <span className="truncate hidden sm:inline">
+                    {courseTitle}
+                  </span>
+                </>
               )}
             </div>
             <h3 className="text-sm sm:text-base font-semibold text-white font-heading truncate mt-0.5">
@@ -104,16 +111,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={() => setIsTheater(!isTheater)}
-              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium transition cursor-pointer"
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-medium transition cursor-pointer whitespace-nowrap shrink-0"
               title={isTheater ? 'Standard View' : 'Theater Mode'}
             >
-              <Maximize2 className="w-3.5 h-3.5" />
+              <Maximize2 className="w-3.5 h-3.5 text-amber-400" />
               <span>{isTheater ? 'Compact' : 'Theater'}</span>
             </button>
 
             <button
               onClick={onClose}
-              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white border border-white/10 transition cursor-pointer"
+              className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white border border-white/10 transition cursor-pointer shrink-0"
               aria-label="Close Player"
             >
               <X className="w-4 h-4" />
@@ -150,7 +157,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 {requiresAuth && onOpenLogin && (
                   <button
                     onClick={onOpenLogin}
-                    className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs sm:text-sm flex items-center gap-2 cursor-pointer"
+                    className="btn-white-primary py-2.5 px-5 rounded-xl font-semibold text-xs sm:text-sm flex items-center gap-2 cursor-pointer whitespace-nowrap"
                   >
                     <ShieldCheck className="w-4 h-4" />
                     <span>Sign In with Parmar Academy</span>
@@ -161,7 +168,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     setPlayerError('');
                     onRetry?.();
                   }}
-                  className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                  className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Retry Stream</span>
@@ -171,7 +178,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     href={externalSafeUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold transition"
+                    className="py-2.5 px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 text-xs font-semibold transition whitespace-nowrap"
                   >
                     Open Direct Link
                   </a>
@@ -195,20 +202,20 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         </div>
 
         {/* Modal Footer Bar */}
-        <div className="p-3 sm:p-4 bg-[#0d0d10] border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs shrink-0">
+        <div className="px-4 py-3 sm:px-6 bg-[#0a0a0d] border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs shrink-0">
           <div className="flex items-center gap-2 text-zinc-400">
-            <span className={`w-2 h-2 rounded-full ${displayError ? 'bg-rose-500' : 'bg-emerald-500'}`} />
-            <span className="font-medium text-zinc-200">
-              {displayError ? 'Stream Fallback' : 'In-App Player'}
+            <span className="font-semibold text-zinc-200">
+              {displayError ? 'Stream Fallback' : 'L2R STUDY Cinema'}
             </span>
-            <span>· L2R STUDY</span>
+            <span aria-hidden="true">·</span>
+            <span>Protected Lecture Playback</span>
           </div>
 
           <div className="flex items-center gap-2">
             {hasPrev && onPrevLecture && (
               <button
                 onClick={onPrevLecture}
-                className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 flex items-center gap-1 font-medium transition cursor-pointer"
+                className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-white/10 flex items-center gap-1 font-medium transition cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ChevronLeft className="w-4 h-4" />
                 <span>Prev Lecture</span>
@@ -218,7 +225,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             {hasNext && onNextLecture && (
               <button
                 onClick={onNextLecture}
-                className="btn-white-primary px-3.5 py-1.5 rounded-xl font-semibold flex items-center gap-1 cursor-pointer"
+                className="btn-white-primary px-3.5 py-1.5 rounded-xl font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <span>Next Lecture</span>
                 <ChevronRight className="w-4 h-4" />
