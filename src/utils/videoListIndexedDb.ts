@@ -305,22 +305,24 @@ export async function saveIndexedCourseDetail(
   };
   await idbPut(STORE_COURSE_TREES, record);
 
-  // Also index individual folder video lists that came pre-populated with this tree
+  // Also index individual folder video/PDF lists that came pre-populated with this tree
   const indexFolderNodes = async (nodes: TreeNode[]) => {
     for (const node of nodes) {
-      if (node.id && Array.isArray(node.videos) && node.videos.length > 0) {
-        const totalVideos = Math.max(Number(node.total_videos || 0), node.videos.length);
-        const hasMore = Boolean(node.videos_has_more || totalVideos > node.videos.length);
+      const hasVideos = Array.isArray(node.videos) && node.videos.length > 0;
+      const hasPdfs = Array.isArray(node.pdfs) && node.pdfs.length > 0;
+      if (node.id && (hasVideos || hasPdfs)) {
+        const totalVideos = Math.max(Number(node.total_videos || 0), node.videos?.length || 0);
+        const hasMore = Boolean(node.videos_has_more || totalVideos > (node.videos?.length || 0));
         const existingFolder = await getIndexedFolderVideos(courseId, node.id);
         const mergedVideos = existingFolder
-          ? mergeVideoListsUnique(node.videos, existingFolder.videos, 'append')
-          : node.videos;
+          ? mergeVideoListsUnique(node.videos || [], existingFolder.videos, 'append')
+          : node.videos || [];
         const mergedTotal = Math.max(totalVideos, existingFolder?.totalVideos || 0, mergedVideos.length);
         await saveIndexedFolderVideos(courseId, node.id, {
           videos: mergedVideos,
-          pdfs: node.pdfs || existingFolder?.pdfs || [],
-          children: node.children || existingFolder?.children || [],
-          tests: node.tests || existingFolder?.tests || [],
+          pdfs: hasPdfs ? node.pdfs! : existingFolder?.pdfs || [],
+          children: node.children && node.children.length > 0 ? node.children : existingFolder?.children || [],
+          tests: node.tests && node.tests.length > 0 ? node.tests : existingFolder?.tests || [],
           totalVideos: mergedTotal,
           hasMore: existingFolder ? mergedVideos.length < mergedTotal : hasMore,
           lastSyncAt

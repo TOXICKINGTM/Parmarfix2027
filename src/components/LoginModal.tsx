@@ -6,15 +6,13 @@ interface LoginModalProps {
   onClose: () => void;
   onLoginSuccess: (user: { phone: string; name: string }) => void;
   currentUser?: { phone: string; name: string } | null;
-  onLogout?: () => void;
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
   isOpen,
   onClose,
   onLoginSuccess,
-  currentUser,
-  onLogout
+  currentUser
 }) => {
   const [phone, setPhone] = useState('');
   const [otp, setOtp] = useState('');
@@ -172,17 +170,6 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                 >
                   Continue Learning
                 </button>
-                {onLogout && (
-                  <button
-                    onClick={() => {
-                      onLogout();
-                      setStep('phone');
-                    }}
-                    className="py-2.5 px-4 rounded-xl font-semibold text-xs text-pink-400 hover:text-white bg-pink-950/40 hover:bg-pink-900 border border-pink-500/30 transition"
-                  >
-                    Logout
-                  </button>
-                )}
               </div>
             </div>
           ) : step === 'phone' ? (

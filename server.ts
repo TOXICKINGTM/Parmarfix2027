@@ -61,7 +61,8 @@ const APPX_DEFAULT_KEY = Buffer.from('638udh3829162018', 'utf8');
 const APPX_DEFAULT_IV = Buffer.from('fedcba9876543210', 'utf8');
 const SESSION_COOKIE_NAME = 'l2r_sid';
 const STUDY_KEY_COOKIE_NAME = 'l2r_sk_pass';
-const SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+const SESSION_COOKIE_MAX_AGE_SEC = 400 * 24 * 60 * 60;
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
 const STREAM_SEAL_KEY = crypto.createHash('sha256').update(`l2r-stream-seal:${SESSION_SECRET}`).digest();
 const CRED_SEAL_KEY = crypto.createHash('sha256').update(`l2r-cred-seal:${SESSION_SECRET}`).digest();
@@ -485,8 +486,9 @@ const persistedDailyUpdatesFallback: { data: any | null; updatedAt: number } = {
 const pendingPdfMetaPatch = new Map<string, { url: string; version: string; key: string }>();
 let pdfMetaFlushTimer: NodeJS.Timeout | null = null;
 function queuePdfMetaPersist(url: string, version: string, key: string): void {
-  const hashKey = crypto.createHash('sha256').update(url).digest('hex').slice(0, 32);
-  pendingPdfMetaPatch.set(hashKey, { url, version, key });
+  const canonUrl = canonicalizePdfUrl(url) || url;
+  const hashKey = crypto.createHash('sha256').update(canonUrl).digest('hex').slice(0, 32);
+  pendingPdfMetaPatch.set(hashKey, { url: canonUrl, version, key });
   if (pdfMetaFlushTimer) return;
   pdfMetaFlushTimer = setTimeout(() => {
     pdfMetaFlushTimer = null;
@@ -1134,7 +1136,7 @@ function isHttpsRequest(req: express.Request): boolean {
 }
 
 function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const maxAgeSec = Math.min(Math.floor(SESSION_TTL_MS / 1000), SESSION_COOKIE_MAX_AGE_SEC);
   const https = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -1742,7 +1744,7 @@ async function resolveServerSessionToken(
     if (!/^[a-f0-9]{16,96}$/.test(sid)) return null;
 
     const cloud = await getCloudSession(sid);
-    if (!cloud || !cloud.expiresAt || cloud.expiresAt <= Date.now()) {
+    if (!cloud) {
       return null;
     }
     const candidateHash = hashSessionToken(token);
@@ -1750,22 +1752,38 @@ async function resolveServerSessionToken(
       return null;
     }
 
+    // Keep restored permanent session synced with the freshest saved upstream token in Firebase
+    let latestUpstreamToken = cloud.upstreamToken;
+    let latestRefreshToken = cloud.refreshToken;
+    let latestTokenExpiresAt = cloud.tokenExpiresAt;
+    let latestDeviceId = cloud.deviceId;
+    if (cloud.upstreamUserId) {
+      const latestAcc = await getCloudAccountByUserId(cloud.upstreamUserId).catch(() => null);
+      if (latestAcc?.upstreamToken && latestAcc.upstreamToken !== latestUpstreamToken) {
+        latestUpstreamToken = latestAcc.upstreamToken;
+        latestRefreshToken = latestAcc.refreshToken || latestRefreshToken;
+        latestTokenExpiresAt = latestAcc.tokenExpiresAt || latestTokenExpiresAt;
+        latestDeviceId = latestAcc.deviceId || latestDeviceId;
+      }
+    }
+
+    const permanentExpiresAt = Math.max(Number(cloud.expiresAt) || 0, Date.now() + SESSION_TTL_MS);
     const restored: ServerAuthSession = {
       sessionId: cloud.sessionId,
       sessionToken: token,
       userId: cloud.userId,
       ...(cloud.upstreamUserId ? { upstreamUserId: cloud.upstreamUserId } : {}),
-      ...(cloud.upstreamToken ? { upstreamToken: cloud.upstreamToken } : {}),
-      ...(cloud.refreshToken ? { refreshToken: cloud.refreshToken } : {}),
-      ...(cloud.tokenExpiresAt ? { tokenExpiresAt: cloud.tokenExpiresAt } : {}),
-      ...(cloud.deviceId ? { deviceId: cloud.deviceId } : {}),
+      ...(latestUpstreamToken ? { upstreamToken: latestUpstreamToken } : {}),
+      ...(latestRefreshToken ? { refreshToken: latestRefreshToken } : {}),
+      ...(latestTokenExpiresAt ? { tokenExpiresAt: latestTokenExpiresAt } : {}),
+      ...(latestDeviceId ? { deviceId: latestDeviceId } : {}),
       ...(cloud.username ? { username: cloud.username } : {}),
       user: {
         ...cloud.user,
         ...(cloud.username ? { username: cloud.username } : {})
       },
       createdAt: cloud.createdAt,
-      expiresAt: cloud.expiresAt
+      expiresAt: permanentExpiresAt
     };
     sessionStore.set(sid, restored);
     return restored;
@@ -2538,11 +2556,66 @@ function sanitizeValidMediaUrl(rawVal: unknown): string | undefined {
   return safe;
 }
 
+const VOLATILE_PDF_QUERY_PARAMS = new Set([
+  'urlprefix',
+  'expires',
+  'keyname',
+  'signature',
+  'policy',
+  'key-pair-id',
+  'token',
+  'sig',
+  'ts',
+  'e',
+  'h',
+  '_',
+  'googleaccessid'
+]);
+
+function canonicalizePdfUrl(rawUrl: unknown): string {
+  const s = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    const kept: Array<[string, string]> = [];
+    parsed.searchParams.forEach((value, key) => {
+      const lk = key.toLowerCase();
+      if (VOLATILE_PDF_QUERY_PARAMS.has(lk) || lk.startsWith('x-amz-') || lk.startsWith('x-goog-')) {
+        return;
+      }
+      kept.push([key, value]);
+    });
+    kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+    const qs = kept.length > 0 ? `?${new URLSearchParams(kept).toString()}` : '';
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${parsed.pathname}${qs}`;
+  } catch {
+    return s.split('?')[0].trim();
+  }
+}
+
+function getSignedUrlExpirySec(rawUrl: unknown): number {
+  const s = typeof rawUrl === 'string' ? rawUrl : '';
+  const m = s.match(/[?&](?:Expires|expires)=(\d{9,13})/);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  return Number.isFinite(val) ? (val > 1e11 ? Math.floor(val / 1000) : val) : 0;
+}
+
 function registerPdfRef(rawUrl: unknown): string | undefined {
   const parsed = validateSafeProxyUrl(rawUrl);
   if (!parsed) return undefined;
-  const ref = `pdf_${crypto.createHash('sha256').update(parsed.href).digest('hex').slice(0, 24)}`;
-  pdfRefMap.set(ref, parsed.href);
+  const canon = canonicalizePdfUrl(parsed.href) || parsed.href;
+  const ref = `pdf_${crypto.createHash('sha256').update(canon).digest('hex').slice(0, 24)}`;
+  const existing = pdfRefMap.get(ref);
+  if (!existing) {
+    pdfRefMap.set(ref, parsed.href);
+  } else {
+    const newExp = getSignedUrlExpirySec(parsed.href);
+    const oldExp = getSignedUrlExpirySec(existing);
+    if (newExp >= oldExp || (newExp === 0 && oldExp === 0)) {
+      pdfRefMap.set(ref, parsed.href);
+    }
+  }
   return ref;
 }
 
@@ -2561,9 +2634,11 @@ function registerEncryptedPdfMeta(url: string | undefined, versionRaw: unknown, 
   const rawKey = String(keyRaw || '').trim();
   const decKey = rawKey ? decryptAppxField(rawKey) || rawKey : '';
   if ((ver === '1' || ver === '2') && decKey) {
-    const existingMeta = encryptedPdfMetaMap.get(url);
+    const canon = canonicalizePdfUrl(url) || url;
+    const existingMeta = encryptedPdfMetaMap.get(canon) || encryptedPdfMetaMap.get(url);
     const isNew = !existingMeta || existingMeta.version !== ver || existingMeta.key !== decKey;
     encryptedPdfMetaMap.set(url, { version: ver, key: decKey });
+    encryptedPdfMetaMap.set(canon, { version: ver, key: decKey });
     try {
       const u = new URL(url);
       encryptedPdfMetaMap.set(`${u.hostname}${u.pathname}`, { version: ver, key: decKey });
@@ -2572,7 +2647,7 @@ function registerEncryptedPdfMeta(url: string | undefined, versionRaw: unknown, 
       // ignore
     }
     if (isNew) {
-      queuePdfMetaPersist(url, ver, decKey);
+      queuePdfMetaPersist(canon, ver, decKey);
     }
   }
 }
@@ -3026,6 +3101,104 @@ function mergeCourseRecords(existing: NormalizedCourse, incoming: NormalizedCour
   };
 }
 
+function getPdfDedupeKey(p: any): string {
+  const rawUrl = String(p?.link || p?.url || '').trim();
+  if (rawUrl) {
+    const canon = canonicalizePdfUrl(rawUrl);
+    if (canon) return canon;
+  }
+  const ref = String(p?.pdfRef || '').trim();
+  if (ref) return ref;
+  return `title:${String(p?.title || '').trim().toLowerCase()}`;
+}
+
+function dedupePdfsList(arr: any[]): any[] {
+  const out: any[] = [];
+  const indexByKey = new Map<string, number>();
+  for (const p of arr || []) {
+    if (!p || !p.title) continue;
+    const key = getPdfDedupeKey(p);
+    if (!key || key === 'title:') continue;
+    const prevIdx = indexByKey.get(key);
+    if (prevIdx !== undefined) {
+      const prev = out[prevIdx];
+      const prevLink = String(prev.link || prev.url || '').trim();
+      const nextLink = String(p.link || p.url || '').trim();
+      const prevExp = getSignedUrlExpirySec(prevLink);
+      const nextExp = getSignedUrlExpirySec(nextLink);
+      const bestLink =
+        nextLink && (!prevLink || nextExp > prevExp)
+          ? nextLink
+          : prevLink || nextLink;
+      const prevTitle = String(prev.title || '').trim();
+      const nextTitle = String(p.title || '').trim();
+      out[prevIdx] = {
+        ...prev,
+        ...p,
+        title: nextTitle.length > prevTitle.length ? nextTitle : prevTitle,
+        ...(bestLink ? { link: bestLink } : {}),
+        ...(prev.thumbnail || p.thumbnail ? { thumbnail: prev.thumbnail || p.thumbnail } : {}),
+        ...(prev.dateAndTime || p.dateAndTime ? { dateAndTime: prev.dateAndTime || p.dateAndTime } : {})
+      };
+      continue;
+    }
+    indexByKey.set(key, out.length);
+    out.push(p);
+  }
+  return out;
+}
+
+function collectTreePdfKeys(nodes: any[], out = new Set<string>()): Set<string> {
+  for (const node of nodes || []) {
+    if (!node || typeof node !== 'object') continue;
+    for (const p of node.pdfs || []) {
+      const key = getPdfDedupeKey(p);
+      if (key && key !== 'title:') out.add(`${String(node.id || '')}::${key}`);
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      collectTreePdfKeys(node.children, out);
+    }
+  }
+  return out;
+}
+
+function collectAllBatchPdfCanonKeys(nodes: any[], out = new Set<string>()): Set<string> {
+  for (const node of nodes || []) {
+    if (!node || typeof node !== 'object') continue;
+    for (const p of node.pdfs || []) {
+      const key = getPdfDedupeKey(p);
+      if (key && key !== 'title:') out.add(key);
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      collectAllBatchPdfCanonKeys(node.children, out);
+    }
+  }
+  return out;
+}
+
+function dedupeTreePdfs(nodes: any[]): any[] {
+  if (!Array.isArray(nodes) || nodes.length === 0) return Array.isArray(nodes) ? nodes : [];
+  return nodes.map((node) => {
+    if (!node || typeof node !== 'object') return node;
+    const children = Array.isArray(node.children) ? dedupeTreePdfs(node.children) : [];
+    const videos = Array.isArray(node.videos) ? node.videos : [];
+    const pdfs = Array.isArray(node.pdfs) ? dedupePdfsList(node.pdfs) : [];
+    return {
+      ...node,
+      children,
+      videos,
+      pdfs,
+      total_items: children.length + videos.length + pdfs.length
+    };
+  });
+}
+
+function isUserVerifiedOwner(userId: string | null | undefined, courseId: string): boolean {
+  const cleanUid = String(userId || '').trim();
+  if (!cleanUid) return false;
+  return Boolean(userEnrolledCourseIdsCache.get(cleanUid)?.has(courseId));
+}
+
 function mergeCourseTrees(primary: any[], secondary: any[]): any[] {
   if (!Array.isArray(primary) || primary.length === 0) return Array.isArray(secondary) ? secondary : [];
   if (!Array.isArray(secondary) || secondary.length === 0) return primary;
@@ -3067,18 +3240,6 @@ function mergeCourseTrees(primary: any[], secondary: any[]): any[] {
     }
     return out;
   };
-  const dedupePdfs = (arr: any[]) => {
-    const out: any[] = [];
-    const seen = new Set<string>();
-    for (const p of arr) {
-      if (!p || !p.title) continue;
-      const key = `${String(p.link || '').trim()}|${String(p.title).trim().toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(p);
-    }
-    return out;
-  };
 
   const merged = primary.map((pNode) => {
     const sNode =
@@ -3090,7 +3251,7 @@ function mergeCourseTrees(primary: any[], secondary: any[]): any[] {
 
     const children = mergeCourseTrees(pNode.children || [], sNode.children || []);
     const videos = dedupeVideos([...(pNode.videos || []), ...(sNode.videos || [])]);
-    const pdfs = dedupePdfs([...(pNode.pdfs || []), ...(sNode.pdfs || [])]);
+    const pdfs = dedupePdfsList([...(pNode.pdfs || []), ...(sNode.pdfs || [])]);
     const tests = pNode.tests?.length ? pNode.tests : sNode.tests || [];
 
     return {
@@ -3210,19 +3371,31 @@ function upsertSyncedBatch(
     }
   }
 
-  const prevStats = existing ? computeTreeStats(existing.tree || []) : { folders: 0, videos: 0, pdfs: 0, tests: 0 };
+  const prevPdfStats = existing ? collectTreePdfKeys(existing.tree || []) : new Set<string>();
   const rawMergedTree = existing ? mergeCourseTrees(tree, existing.tree) : tree;
-  const mergedTree = reconcileTreeWithStoredStreams(rawMergedTree, mergedStreams, course.id);
+  const reconciledTree = reconcileTreeWithStoredStreams(rawMergedTree, mergedStreams, course.id);
+  const mergedTree = dedupeTreePdfs(reconciledTree);
+  const prevStats = existing ? computeTreeStats(existing.tree || []) : { folders: 0, videos: 0, pdfs: 0, tests: 0 };
   const stats = computeTreeStats(mergedTree);
+  const nextPdfStats = collectTreePdfKeys(mergedTree);
+  let hasNewUniquePdf = false;
+  for (const k of nextPdfStats) {
+    if (!prevPdfStats.has(k)) {
+      hasNewUniquePdf = true;
+      break;
+    }
+  }
+  const pdfDeduped = Boolean(existing && stats.pdfs < prevStats.pdfs);
   const treeGrew =
     !existing ||
     stats.folders > prevStats.folders ||
     stats.videos > prevStats.videos ||
-    stats.pdfs > prevStats.pdfs ||
+    hasNewUniquePdf ||
     stats.tests > prevStats.tests;
+  const treeChanged = treeGrew || pdfDeduped;
 
   // Skip unnecessary disk/Firebase rewrites when nothing genuinely new arrived
-  if (existing && !streamsChanged && !treeGrew && !markFullySynced && !markTreeSynced) {
+  if (existing && !streamsChanged && !treeChanged && !markFullySynced && !markTreeSynced) {
     return false;
   }
 
@@ -3234,7 +3407,7 @@ function upsertSyncedBatch(
     ...(existing ? mergeCourseRecords(existing.course, course) : course),
     total_folders: Math.max(course.total_folders || 0, existing?.course.total_folders || 0, stats.folders),
     total_videos: Math.max(course.total_videos || 0, existing?.course.total_videos || 0, stats.videos),
-    total_pdfs: Math.max(course.total_pdfs || 0, existing?.course.total_pdfs || 0, stats.pdfs),
+    total_pdfs: stats.pdfs,
     total_tests: Math.max(course.total_tests || 0, existing?.course.total_tests || 0, stats.tests),
     synced: isFullySynced,
     unlockedForAll: Boolean(existing?.course.unlockedForAll || hasContent)
@@ -3261,7 +3434,7 @@ function upsertSyncedBatch(
   }
 
   // Invalidate stale public/user caches for this batch so all users see updated tree immediately
-  if (streamsChanged || treeGrew || markFullySynced) {
+  if (streamsChanged || treeChanged || markFullySynced) {
     for (const key of courseDetailCache.keys()) {
       if (key.startsWith(`${course.id}:`)) {
         courseDetailCache.delete(key);
@@ -3273,7 +3446,7 @@ function upsertSyncedBatch(
       }
     }
   }
-  return streamsChanged || treeGrew;
+  return streamsChanged || treeChanged;
 }
 
 const MAX_CONCURRENT_APPX = 6;
@@ -3893,6 +4066,9 @@ function registerAppxItemsToMedia(
         item.pdf_summary_link ||
         item.lecture_summary_url
     );
+    const pdf2Summary = sanitizeValidMediaUrl(
+      decryptAppxField(item.pdf2_summary_link) || item.pdf2_summary_link
+    );
     const studyMaterial = sanitizeValidMediaUrl(
       decryptAppxField(item.study_material_link || item.attach_link || item.notes_link || item.handout_link) ||
         item.study_material_link ||
@@ -3995,9 +4171,9 @@ function registerAppxItemsToMedia(
       if (!rawLink) return;
       registerEncryptedPdfMeta(rawLink, pVer, pKey);
       const pdfTitle = suffix ? `${title} (${suffix})` : title;
-      const dedupeKey = `${rawLink}|${pdfTitle.toLowerCase()}`;
-      if (seenPdfKeys.has(dedupeKey)) return;
-      seenPdfKeys.add(dedupeKey);
+      const canonLink = canonicalizePdfUrl(rawLink) || rawLink;
+      if (seenPdfKeys.has(canonLink)) return;
+      seenPdfKeys.add(canonLink);
       pdfs.push({
         title: pdfTitle,
         link: rawLink,
@@ -4011,11 +4187,13 @@ function registerAppxItemsToMedia(
       pushPdf(pdf1 || filePdf, '', encVer, encKey);
       if (pdf2 && pdf2 !== pdf1) pushPdf(pdf2, 'Part 2', encVer2, encKey2);
       if (pdfSummary && pdfSummary !== pdf1 && pdfSummary !== pdf2) pushPdf(pdfSummary, 'Summary');
+      if (pdf2Summary && pdf2Summary !== pdf1 && pdf2Summary !== pdf2) pushPdf(pdf2Summary, 'Summary 2');
       if (studyMaterial && studyMaterial !== pdf1 && studyMaterial !== pdf2) pushPdf(studyMaterial, 'Material');
     } else {
       if (pdf1) pushPdf(pdf1, 'Class Notes', encVer, encKey);
       if (pdf2 && pdf2 !== pdf1) pushPdf(pdf2, 'Practice Sheet', encVer2, encKey2);
       if (pdfSummary && pdfSummary !== pdf1 && pdfSummary !== pdf2) pushPdf(pdfSummary, 'Summary Notes');
+      if (pdf2Summary && pdf2Summary !== pdf1 && pdf2Summary !== pdf2) pushPdf(pdf2Summary, 'Practice Summary');
       if (studyMaterial && studyMaterial !== pdf1 && studyMaterial !== pdf2) pushPdf(studyMaterial, 'Study Material');
     }
   }
@@ -4429,7 +4607,7 @@ async function buildAuthenticatedTree(
 
   const tests = Array.isArray(testsRes?.data) ? testsRes.data : [];
   let builtTree: any[] = [];
-  let complete = true;
+  let complete = subjects.length > 0 || folderRoot.children.length > 0 || folderRoot.videos.length > 0 || folderRoot.pdfs.length > 0;
 
   if (subjects.length > 0) {
     const subjectNodes: any[] = [];
@@ -4538,28 +4716,32 @@ async function buildAuthenticatedTree(
     builtTree = mergeCourseTrees(builtTree, folderNodes);
   }
 
-  // Register any live / previous live sessions and attach any unplaced ones into a Live Sessions folder
+  // Register any live / previous live sessions and attach any unplaced videos OR newly attached PDFs into this batch's Live Sessions folder
   const existingVideoIds = collectVideoIdsFromTree(builtTree);
+  const existingPdfKeys = collectAllBatchPdfCanonKeys(builtTree);
   const supplementRaw = [...liveSupplement.liveItems, ...liveSupplement.prevLiveItems];
   if (supplementRaw.length > 0) {
-    registerAppxItemsToMedia(supplementRaw, courseId, '', '', streamCollector);
+    const allLiveMedia = registerAppxItemsToMedia(supplementRaw, courseId, '', '', streamCollector);
     const unplaced = supplementRaw.filter((it: any) => {
       const vid = String(it?.id || '').trim();
       return vid && !existingVideoIds.has(vid);
     });
-    if (unplaced.length > 0) {
-      const extraMedia = registerAppxItemsToMedia(unplaced, courseId, '', '', streamCollector);
-      if (extraMedia.videos.length > 0 || extraMedia.pdfs.length > 0) {
-        builtTree.push({
-          id: `parmar_live_${courseId}`,
-          name: 'Live & Recorded Sessions',
-          children: [],
-          videos: extraMedia.videos,
-          pdfs: extraMedia.pdfs,
-          tests: [],
-          total_items: extraMedia.videos.length + extraMedia.pdfs.length
-        });
-      }
+    const extraVideoMedia = unplaced.length > 0
+      ? registerAppxItemsToMedia(unplaced, courseId, '', '', streamCollector)
+      : { videos: [], pdfs: [] };
+    const newLivePdfs = dedupePdfsList(
+      allLiveMedia.pdfs.filter((p) => !existingPdfKeys.has(getPdfDedupeKey(p)))
+    );
+    if (extraVideoMedia.videos.length > 0 || newLivePdfs.length > 0) {
+      builtTree.push({
+        id: `parmar_live_${courseId}`,
+        name: 'Live & Recorded Sessions',
+        children: [],
+        videos: extraVideoMedia.videos,
+        pdfs: newLivePdfs,
+        tests: [],
+        total_items: extraVideoMedia.videos.length + newLivePdfs.length
+      });
     }
   }
 
@@ -4991,8 +5173,10 @@ function backfillMissingCourseStreams(
         if (b) {
           b.tree = reconcileTreeWithStoredStreams(b.tree || [], b.videoStreams || {}, courseId);
           b.course.unlockedForAll = true;
-          b.course.ownerUserIds = Array.from(new Set([...(b.course.ownerUserIds || []), userId]));
-          if (!b.course.syncedByUserId) b.course.syncedByUserId = userId;
+          if (isUserVerifiedOwner(userId, courseId)) {
+            b.course.ownerUserIds = Array.from(new Set([...(b.course.ownerUserIds || []), userId]));
+            if (!b.course.syncedByUserId) b.course.syncedByUserId = userId;
+          }
           b.syncedAt = Date.now();
           syncedDb.updatedAt = Date.now();
           saveSyncedDb();
@@ -5015,10 +5199,12 @@ function backfillMissingCourseStreams(
         courseId
       );
       finalBatch.course.unlockedForAll = true;
-      finalBatch.course.ownerUserIds = Array.from(
-        new Set([...(finalBatch.course.ownerUserIds || []), userId])
-      );
-      finalBatch.course.syncedByUserId = userId;
+      if (isUserVerifiedOwner(userId, courseId)) {
+        finalBatch.course.ownerUserIds = Array.from(
+          new Set([...(finalBatch.course.ownerUserIds || []), userId])
+        );
+        finalBatch.course.syncedByUserId = userId;
+      }
       finalBatch.syncedAt = Date.now();
       syncedDb.updatedAt = Date.now();
       saveSyncedDb();
@@ -7147,7 +7333,7 @@ async function resolveVideoStream(
           candidates: finalMerged
         };
         syncedDb.batches[courseId].course.unlockedForAll = true;
-        if (resolvedOwnerUserId) {
+        if (resolvedOwnerUserId && isUserVerifiedOwner(resolvedOwnerUserId, courseId)) {
           syncedDb.batches[courseId].course.ownerUserIds = Array.from(
             new Set([...(syncedDb.batches[courseId].course.ownerUserIds || []), resolvedOwnerUserId])
           );
@@ -7204,7 +7390,6 @@ async function resolveVideoStream(
         status: 'error',
         code: token ? 404 : 401,
         requiresAuth: !token || sawCallerAuthExpired,
-        ...(sawCallerAuthExpired ? { tokenExpired: true } : {}),
         error: token
           ? 'No playable stream link is available yet for this lecture. If this batch was purchased on another Parmar ID, sign in with that ID once to save it permanently.'
           : 'Please sign in once with an enrolled Parmar Academy ID / password / OTP to unlock and save this new lecture.',
@@ -7802,11 +7987,33 @@ app.get('/api/auth/session', async (req, res) => {
       }
     }
 
+    // Sync latest saved upstream token from Firebase into the active permanent session & slide expiry forward
+    let sessionDirty = false;
+    if (appSession.upstreamUserId) {
+      const cloudAcc = await getCloudAccountByUserId(appSession.upstreamUserId).catch(() => null);
+      if (cloudAcc?.upstreamToken && cloudAcc.upstreamToken !== appSession.upstreamToken) {
+        appSession.upstreamToken = cloudAcc.upstreamToken;
+        appSession.refreshToken = cloudAcc.refreshToken || appSession.refreshToken;
+        appSession.tokenExpiresAt = cloudAcc.tokenExpiresAt || appSession.tokenExpiresAt;
+        appSession.deviceId = cloudAcc.deviceId || appSession.deviceId;
+        sessionDirty = true;
+      }
+    }
+    if (!appSession.expiresAt || appSession.expiresAt - Date.now() < 5 * 365 * 24 * 60 * 60 * 1000) {
+      appSession.expiresAt = Date.now() + SESSION_TTL_MS;
+      sessionDirty = true;
+    }
+    if (sessionDirty) {
+      sessionStore.set(appSession.sessionId, appSession);
+      void persistSessionToCloud(appSession);
+    }
+
     setSessionCookie(req, res, appSession.sessionToken);
     return res.json({
       authenticated: true,
       valid: true,
       expired: false,
+      permanent: true,
       pinConfigured: Boolean(appSession.username || appSession.user.username),
       token: appSession.sessionToken,
       userId: appSession.userId,
@@ -7831,18 +8038,16 @@ app.get('/api/auth/session', async (req, res) => {
   });
 });
 
-// 4b. Auth: Logout and clear server session + cloud session + HttpOnly cookie
+// 4b. Auth: Logout is intentionally disabled so logged-in accounts remain permanently active
 app.post('/api/auth/logout', async (req, res) => {
   if (!verifyMutationOrigin(req)) {
     return res.status(403).json({ success: false, error: 'Cross-site request rejected.' });
   }
-  const { appSession } = await resolveAuthContext(req);
-  if (appSession) {
-    sessionStore.delete(appSession.sessionId);
-    await deleteCloudSession(appSession.sessionId).catch(() => false);
-  }
-  clearSessionCookie(req, res);
-  return res.json({ success: true });
+  return res.json({
+    success: true,
+    permanent: true,
+    message: 'Your login stays permanently active so your batches and lectures keep updating.'
+  });
 });
 
 // 4c. Study Key Status (server-authoritative 24-hour per-device unlock check)
@@ -8317,7 +8522,7 @@ app.post('/api/course/:id/delta', async (req, res) => {
         const knownPdfs = new Set<string>(
           (fMeta?.knownPdfTitles || []).map((t) => String(t || '').trim()).filter(Boolean)
         );
-        const serverPdfs = Array.isArray(node.pdfs) ? node.pdfs : [];
+        const serverPdfs = dedupePdfsList(Array.isArray(node.pdfs) ? node.pdfs : []);
         const newPdfs =
           fMeta && Array.isArray(fMeta.knownPdfTitles)
             ? serverPdfs.filter((p: any) => {
@@ -8325,7 +8530,8 @@ app.post('/api/course/:id/delta', async (req, res) => {
                 const ref = rawUrl ? registerPdfRef(rawUrl) : p?.pdfRef;
                 const key = String(ref || p?.title || '').trim();
                 const legacyKey = String(rawUrl || p?.title || '').trim();
-                return !knownPdfs.has(key) && !knownPdfs.has(legacyKey);
+                const canonKey = rawUrl ? canonicalizePdfUrl(rawUrl) : '';
+                return !knownPdfs.has(key) && !knownPdfs.has(legacyKey) && (!canonKey || !knownPdfs.has(canonKey));
               })
             : [];
 
@@ -8454,14 +8660,15 @@ app.post('/api/course/:id/folder/:folderId/delta', async (req, res) => {
         ? req.body.knownPdfKeys.map((k: unknown) => String(k || '').trim()).filter(Boolean)
         : []
     );
-    const serverPdfs = Array.isArray(result.data.pdfs) ? result.data.pdfs : [];
+    const serverPdfs = dedupePdfsList(Array.isArray(result.data.pdfs) ? result.data.pdfs : []);
     const newPdfs = Array.isArray(req.body?.knownPdfKeys)
       ? serverPdfs.filter((p: any) => {
           const rawUrl = sanitizeHttpUrl(p?.link || p?.url);
           const ref = rawUrl ? registerPdfRef(rawUrl) : p?.pdfRef;
           const key = String(ref || p?.title || '').trim();
           const legacyKey = String(rawUrl || p?.title || '').trim();
-          return !knownPdfKeys.has(key) && !knownPdfKeys.has(legacyKey);
+          const canonKey = rawUrl ? canonicalizePdfUrl(rawUrl) : '';
+          return !knownPdfKeys.has(key) && !knownPdfKeys.has(legacyKey) && (!canonKey || !knownPdfKeys.has(canonKey));
         })
       : [];
 
@@ -8649,7 +8856,13 @@ async function refreshGlobalLiveClasses(
     const chunk = batchTargets.slice(i, i + 4);
     await Promise.all(
       chunk.map(async (course) => {
-        const sup = await fetchCourseLiveAndPreviousVideos(course.id, requestHeaders).catch(() => ({
+        const batchAuthHeaders =
+          token && userId
+            ? requestHeaders
+            : await getSilentPlaybackFallbackAuth(course.id)
+                .then((fb) => (fb?.token && fb?.userId ? buildAppxAuthHeaders(fb.token, fb.userId) : requestHeaders))
+                .catch(() => requestHeaders);
+        const sup = await fetchCourseLiveAndPreviousVideos(course.id, batchAuthHeaders).catch(() => ({
           liveItems: [],
           prevLiveItems: []
         }));
@@ -9192,25 +9405,76 @@ async function startServer() {
   }
 
 let dailyAutoSyncRunning = false;
+let duplicatePdfCleanupDone = false;
+
+async function cleanupDuplicatePdfsInStoredBatches(): Promise<number> {
+  if (duplicatePdfCleanupDone) return 0;
+  duplicatePdfCleanupDone = true;
+  let cleanedBatches = 0;
+  for (const [courseId, batch] of Object.entries(syncedDb.batches)) {
+    if (!batch || !Array.isArray(batch.tree) || batch.tree.length === 0) continue;
+    const prevStats = computeTreeStats(batch.tree);
+    const dedupedTree = dedupeTreePdfs(batch.tree);
+    const nextStats = computeTreeStats(dedupedTree);
+    if (nextStats.pdfs < prevStats.pdfs || (batch.course.total_pdfs || 0) !== nextStats.pdfs) {
+      batch.tree = dedupedTree;
+      batch.course.total_pdfs = nextStats.pdfs;
+      batch.course.total_folders = Math.max(batch.course.total_folders || 0, nextStats.folders);
+      batch.course.total_videos = Math.max(batch.course.total_videos || 0, nextStats.videos);
+      cleanedBatches++;
+      for (const key of courseDetailCache.keys()) {
+        if (key.startsWith(`${courseId}:`)) courseDetailCache.delete(key);
+      }
+      for (const key of folderDetailCache.keys()) {
+        if (key.startsWith(`${courseId}:`)) folderDetailCache.delete(key);
+      }
+      await saveCloudBatch(courseId, batch).catch(() => false);
+    }
+  }
+  if (cleanedBatches > 0) {
+    syncedDb.updatedAt = Date.now();
+    saveSyncedDb();
+  }
+  return cleanedBatches;
+}
 
 async function runDailyAutoSyncCycle(): Promise<void> {
   if (dailyAutoSyncRunning || Date.now() < appxCooldownUntil) return;
   dailyAutoSyncRunning = true;
   try {
     await hydrateSyncedDbFromCloud().catch(() => {});
-    await refreshGlobalDailyUpdates(true).catch(() => null);
-    await refreshGlobalLiveClasses(null, null, true).catch(() => null);
+    await cleanupDuplicatePdfsInStoredBatches().catch(() => 0);
 
     const accounts = await loadAllCloudAccounts().catch(() => []);
-    for (const acc of accounts) {
+    // Sort so real batch-owner accounts (enrolledBatchIds.length > 0) ALWAYS sync FIRST
+    const ownerAccounts = accounts.filter(
+      (acc) => Array.isArray(acc.enrolledBatchIds) && acc.enrolledBatchIds.length > 0
+    );
+    const otherAccounts = accounts
+      .filter((acc) => !Array.isArray(acc.enrolledBatchIds) || acc.enrolledBatchIds.length === 0)
+      .filter((acc) => Date.now() - (acc.updatedAt || 0) > 12 * 60 * 60 * 1000)
+      .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))
+      .slice(0, 8);
+
+    for (const acc of ownerAccounts) {
       if (Date.now() < appxCooldownUntil) break;
       const uid = String(acc.upstreamUserId || '').trim();
       const tok = String(acc.upstreamToken || '').trim();
       if (!uid || !tok || isJwtExpired(tok)) continue;
-      // Do NOT spam /post/userLogin inside background scheduler — only sync accounts with currently valid tokens
-      const enrolledIds = Array.isArray(acc.enrolledBatchIds) ? acc.enrolledBatchIds : [];
-      if (enrolledIds.length === 0) continue;
+      // Do NOT spam /post/userLogin inside background scheduler — sync all owners with valid tokens
       await syncUserBatchesToStore(tok, uid, { maxStaleMs: DAILY_BATCH_MAX_STALE_MS }).catch(() => null);
+    }
+
+    await refreshGlobalDailyUpdates(true).catch(() => null);
+    await refreshGlobalLiveClasses(null, null, true).catch(() => null);
+
+    // Gently discover newly purchased batches from stale non-owner accounts without starving real owners
+    for (const acc of otherAccounts) {
+      if (Date.now() < appxCooldownUntil) break;
+      const uid = String(acc.upstreamUserId || '').trim();
+      const tok = String(acc.upstreamToken || '').trim();
+      if (!uid || !tok || isJwtExpired(tok)) continue;
+      await fetchAndRegisterEnrolledCourses(tok, uid).catch(() => null);
     }
   } finally {
     dailyAutoSyncRunning = false;

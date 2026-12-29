@@ -68,21 +68,37 @@ const inflightVideoFetches = new Map<string, Promise<{ ok: boolean; status: numb
 
 function mergePdfsUnique(existing: LecturePdf[], incoming: LecturePdf[], prepend = true): LecturePdf[] {
   const ordered = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
-  const seen = new Set<string>();
+  const indexByKey = new Map<string, number>();
   const out: LecturePdf[] = [];
   for (const pdf of ordered) {
     if (!pdf) continue;
-    const key = String(pdf.pdfRef || pdf.link || pdf.url || pdf.title || '').trim();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push({
+    const rawUrl = String(pdf.link || pdf.url || '').split('?')[0].trim().toLowerCase();
+    const key = String(pdf.pdfRef || rawUrl || pdf.title || '').trim().toLowerCase();
+    if (!key) continue;
+    const normalized: LecturePdf = {
       title: String(pdf.title || '').trim(),
       ...(pdf.pdfRef ? { pdfRef: String(pdf.pdfRef), hasPdf: true } : pdf.hasPdf ? { hasPdf: true } : {}),
       ...(pdf.link ? { link: String(pdf.link) } : {}),
       ...(pdf.url ? { url: String(pdf.url) } : {}),
       ...(pdf.thumbnail ? { thumbnail: String(pdf.thumbnail) } : {}),
       ...(pdf.dateAndTime ? { dateAndTime: String(pdf.dateAndTime) } : {})
-    });
+    };
+    const prevIdx = indexByKey.get(key);
+    if (prevIdx !== undefined) {
+      const prev = out[prevIdx];
+      out[prevIdx] = {
+        ...prev,
+        title: normalized.title.length > prev.title.length ? normalized.title : prev.title,
+        ...(prev.pdfRef || normalized.pdfRef ? { pdfRef: prev.pdfRef || normalized.pdfRef, hasPdf: true } : prev.hasPdf || normalized.hasPdf ? { hasPdf: true } : {}),
+        ...(prev.link || normalized.link ? { link: prev.link || normalized.link } : {}),
+        ...(prev.url || normalized.url ? { url: prev.url || normalized.url } : {}),
+        ...(prev.thumbnail || normalized.thumbnail ? { thumbnail: prev.thumbnail || normalized.thumbnail } : {}),
+        ...(prev.dateAndTime || normalized.dateAndTime ? { dateAndTime: prev.dateAndTime || normalized.dateAndTime } : {})
+      };
+      continue;
+    }
+    indexByKey.set(key, out.length);
+    out.push(normalized);
   }
   return out;
 }
@@ -989,16 +1005,6 @@ export default function App() {
     setSyncStatusText('');
   }, []);
 
-  const handleLogout = useCallback(() => {
-    fetch('/api/auth/logout', {
-      method: 'POST',
-      credentials: 'include',
-      headers: buildAuthHeaders(authToken, currentUser?.userId)
-    }).catch(() => {});
-    clearAuthSessionState();
-    setShowLoginModal(true);
-  }, [authToken, currentUser?.userId, clearAuthSessionState]);
-
   const openLoginModal = useCallback(() => {
     setAuthError('');
     if (authToken && isAuthenticated && currentUser) {
@@ -1038,13 +1044,11 @@ export default function App() {
           setPhone(user.phone);
           setAuthStep('success');
           setShowLoginModal(false);
-          if (user.accountType === 'parmar') {
+          if (user.userId || user.accountType === 'parmar') {
             syncEnrolledBatchesAfterLogin(String(payload.token), user.userId, false).catch(() => {});
           }
-        } else if (
-          (res.status === 401 && payload?.valid === false) ||
-          (res.ok && payload?.authenticated === false)
-        ) {
+        } else if (res.status === 401 && payload?.valid === false && payload?.expired === true) {
+          // Keep stored login visible only if server temporarily fails; clear solely when signed token hash is truly invalid
           clearAuthSessionState();
         }
       })
@@ -1058,7 +1062,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [clearAuthSessionState]);
+  }, [clearAuthSessionState, syncEnrolledBatchesAfterLogin]);
 
   // Sync authoritative 24-hour per-device Study Key pass from server on mount/login
   useEffect(() => {
@@ -2323,9 +2327,6 @@ export default function App() {
         });
         return;
       } else {
-        if (data?.tokenExpired && authToken) {
-          clearAuthSessionState();
-        }
         setActiveVideo({
           assetId: video.asset,
           title: video.title,
@@ -2637,7 +2638,7 @@ export default function App() {
                       </p>
                     )}
                     <p className="text-[11px] text-zinc-400 mt-1.5">
-                      {syncStatusText || 'Session token active (1-year cloud session synced).'}
+                      {syncStatusText || 'Permanent login active — your batches & lectures auto-update.'}
                     </p>
                   </div>
 
@@ -2720,12 +2721,6 @@ export default function App() {
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${syncingBatches ? 'animate-spin' : ''}`} />
                       <span>{syncingBatches ? 'Syncing in Background...' : 'Re-Sync Batches'}</span>
-                    </button>
-                    <button
-                      onClick={handleLogout}
-                      className="py-2.5 px-4 rounded-xl font-medium text-xs text-zinc-300 hover:text-white bg-zinc-900 hover:bg-zinc-800 border border-white/10 transition cursor-pointer"
-                    >
-                      Logout
                     </button>
                   </div>
                 </div>
